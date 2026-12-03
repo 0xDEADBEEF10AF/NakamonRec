@@ -34,6 +34,11 @@ struct CalibrationView: View {
     @State private var showDetailCalSheet: Bool = false
     @State private var detailCalSlotIds: [String?] = DetailCalibrationConfig.slotIds
 
+    // 26.12.1: VS 校正で実測した拡大率 (スクショ上) と、パーティ選択を全体探索で校正したときの行間隔 (高さ比)。
+    // 保存時に CalibrationConfig へ書く。nil = 未計測 / 従来の窓
+    @State private var vsMeasuredScale: Double? = nil
+    @State private var partyRowPitchRatio: Double? = nil
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -184,6 +189,10 @@ struct CalibrationView: View {
         guard screen == .partySelect else {
             return (roi.searchVMarginRatio, roi.searchVMarginRatio)
         }
+        // 全体探索で校正した端末は実行時と同じ帯域窓 (26.12.1)
+        if let pitch = partyRowPitchRatio, pitch > 0 {
+            return (pitch * CalibrationDefaults.partyBandUp, pitch * CalibrationDefaults.partyBandDown)
+        }
         if is16x9Screenshot {
             return (CalibrationDefaults.partyScrollAllowanceVRatio16x9,
                     CalibrationDefaults.partyDownMarginVRatio16x9)
@@ -302,6 +311,9 @@ struct CalibrationView: View {
             screenshotImage = img
         }
         rois = roisFromConfig()
+        let cfg = CalibrationStore.load()
+        vsMeasuredScale = cfg.vsMeasuredScale
+        partyRowPitchRatio = cfg.partyRowPitchRatio
         hasCustomTemplate = CustomTemplateStore.exists(customKind)
         // VS 画面のカスタムが大会用で作られている場合 (= グランプリモード) はラベル表示
         isGrandPrixTemplate = (customKind == .vs) && hasCustomTemplate && GrandPrixMode.isEnabled
@@ -335,6 +347,8 @@ struct CalibrationView: View {
         case .win:         rois = [CalibrationDefaults.winROI]
         case .lose:        rois = [CalibrationDefaults.loseROI]
         }
+        if screen == .battlePrep { vsMeasuredScale = nil }
+        if screen == .partySelect { partyRowPitchRatio = nil }
         // 既存カスタムテンプレも削除
         CustomTemplateStore.remove(customKind)
         hasCustomTemplate = false
@@ -355,10 +369,16 @@ struct CalibrationView: View {
     private func persistCalibration() {
         var cfg = CalibrationStore.load()
         switch screen {
-        case .partySelect: cfg.partySelectROIs = rois
+        case .partySelect:
+            cfg.partySelectROIs = rois
+            cfg.partyRowPitchRatio = partyRowPitchRatio
         case .battlePrep:
             if let first = rois.first { cfg.battlePrepVSROI = first }
             if rois.count > 1 { cfg.battlePrepMonsterROIs = Array(rois.dropFirst()) }
+            // 実測倍率は校正スクショの寸法とセットで保存する (REC 中はフレームの解像度へ換算して使う)
+            cfg.vsMeasuredScale = vsMeasuredScale
+            cfg.vsScreenshotWidth = vsMeasuredScale == nil ? nil : screenshotImage.map { Double($0.size.width) }
+            cfg.vsScreenshotHeight = vsMeasuredScale == nil ? nil : screenshotImage.map { Double($0.size.height) }
         case .win:  if let r = rois.first { cfg.winROI = r }
         case .lose: if let r = rois.first { cfg.loseROI = r }
         }
@@ -511,23 +531,18 @@ struct CalibrationView: View {
         beginAutoCal(kind: kind)
 
         DispatchQueue.global(qos: .userInitiated).async {
-            // マルチスケール: 各倍率で最良位置を取り、スコア最大のものを採用
-            var bestLoc: NakamonMatchLocation? = nil
-            for ms in Self.autoCalMicroScales {
-                let scaled = self.templateScaledToScene(base, scene: scene, microScale: ms)
-                let loc = NakamonWrapper.findBestMatchLocation(inScene: scene, templateImg: scaled)
-                if bestLoc == nil || loc.score > bestLoc!.score {
-                    bestLoc = loc
-                }
-            }
-            let finalLoc = bestLoc ?? NakamonWrapper.findBestMatchLocation(inScene: scene, templateImg: base)
+            // 26.12.1: 倍率 0.5〜2.5 を粗く → 最良の周辺を詳しく (iPad など「幅/1080」と表示倍率が違う端末のため)
+            let found = self.findBestScaled(base, in: scene)
+            let finalLoc = found?.loc ?? NakamonWrapper.findBestMatchLocation(inScene: scene, templateImg: base)
+            let scale = found?.scale ?? scene.size.width / 1080.0
             DispatchQueue.main.async {
-                handleResultAutoCalResult(matchLocation: finalLoc, kind: kind, scene: scene)
+                handleResultAutoCalResult(matchLocation: finalLoc, measuredScale: scale, kind: kind, scene: scene)
             }
         }
     }
 
     private func handleResultAutoCalResult(matchLocation: NakamonMatchLocation,
+                                           measuredScale: CGFloat,
                                            kind: CustomTemplateKind,
                                            scene: UIImage) {
         defer { isAutoCalibrating = false }
@@ -548,11 +563,14 @@ struct CalibrationView: View {
         updated.centerYRatio = clamp(matchY, 0, 1)
         rois = [updated]
 
+        // 切り出しの大きさは画面の拡大率に合わせる (iPhone は幅基準と 5% 以内なので従来の既定比率)
+        let nonWidthScale = CalibrationDefaults.nonWidthBasedScale(Double(measuredScale), imageWidth: sceneW)
+        let refW = defaultROI.widthRatio * 1080.0, refH = defaultROI.heightRatio * 2364.0
         if let custom = generateCustomTemplate(scene: scene,
                                                matchCenterXRatio: matchX,
                                                matchCenterYRatio: matchY,
-                                               templateWidthRatio: defaultROI.widthRatio,
-                                               templateHeightRatio: defaultROI.heightRatio) {
+                                               templateWidthRatio: nonWidthScale.map { refW * $0 / sceneW } ?? defaultROI.widthRatio,
+                                               templateHeightRatio: nonWidthScale.map { refH * $0 / sceneH } ?? defaultROI.heightRatio) {
             CustomTemplateStore.save(custom, as: kind)
             hasCustomTemplate = true
         }
@@ -581,52 +599,92 @@ struct CalibrationView: View {
             return
         }
 
-        // per-ROI 近傍探索の窓幅 (デフォルト中心基準)。
-        // X ±0.12 → 0.67〜0.91: 左半分の磁石を窓外に追い出す。
-        //
-        // Y は上下非対称 (Android a2b2096 と同値)。ゲーム UI は幅基準スケール +
-        // 上寄せ配置のため、基準端末より縦長の画面では枠が画面比で上方向へシフトする
-        // (21:9 実測で P3 は ±0.065 窓の外)。上 0.125 / 下 0.044。
-        let searchHalfWRatio: CGFloat = 0.12
-        let searchUpHRatio: CGFloat = 0.125
-        let searchDownHRatio: CGFloat = 0.044
-        let defaults = CalibrationDefaults.partySelectROIs
-        let searchTargets = defaults
-
+        // 26.12.1: 2 段構え (Android BattleAnalyzer.autoCalibrateParty と同方式)。照合はカラー・正規化なし
         DispatchQueue.global(qos: .userInitiated).async {
-            // 各パーティ ROI の近傍窓内で SELECT を探し、その窓の best をそのまま採用する。
-            // 全画面 NMS を廃止したことで、左半分の磁石・上下ツールバーへの誤検出を構造的に排除。
-            // 窓内マッチングはマルチスケールで最良位置を取る (battlePrep スロット探索と同方式)。
-            var locations: [NakamonMatchLocation] = []
-            for def in searchTargets {
-                let cx = Int32(sceneW * CGFloat(def.centerXRatio))
-                // findSpecificMonsterLocation は中心+サイズ指定 (対称窓) のため、
-                // 非対称窓は「中心を上へずらした対称窓」として渡す
-                let cy = Int32(sceneH * (CGFloat(def.centerYRatio) - (searchUpHRatio - searchDownHRatio) / 2))
-                let w = Int32(sceneW * (searchHalfWRatio * 2))
-                let h = Int32(sceneH * (searchUpHRatio + searchDownHRatio))
-                var bestLoc: NakamonMatchLocation? = nil
-                for ms in Self.autoCalMicroScales {
-                    let scaled = self.templateScaledToScene(baseSelect, scene: scene, microScale: ms)
-                    let loc = NakamonWrapper.findSpecificMonsterLocation(
-                        inRegion: scene,
-                        templateImg: scaled,
-                        centerX: cx, centerY: cy,
-                        width: w, height: h
-                    )
-                    if bestLoc == nil || loc.score > bestLoc!.score {
-                        bestLoc = loc
-                    }
-                }
-                if let bestLoc = bestLoc {
-                    locations.append(bestLoc)
-                }
-            }
+            let result = self.partyCalInDefaultWindows(scene: scene, tpl: baseSelect)
+                ?? self.partyCalByFocusedCorner(scene: scene, tpl: baseSelect)
             DispatchQueue.main.async {
-                handleAutoCalibrationResult(locations: locations,
-                                            scene: scene)
+                handlePartyCalResult(result, scene: scene)
             }
         }
+    }
+
+    /// パーティ選択の自動校正結果 (26.12.1)。points = P1〜P3 の角の中心 (scene 画素)
+    struct PartyCalResult {
+        let points: [CGPoint]
+        let scores: [Double]
+        let scale: CGFloat
+        let focusIndex: Int
+        let rowPitchRatio: Double?   // 全体探索で決めたときの行間隔 (高さ比)。nil = 既定の窓で決めた
+        let failure: String?
+    }
+
+    /// 段階 1: 既定位置の近傍 3 窓 (X ±0.12・Y 上 0.125/下 0.044。磁石 = ネームプレート左隣を窓外に追い出す。
+    /// iPhone15 報告 2026-06-28 の全画面 NMS 誤校正の対策)。次の 3 条件がそろったときだけ採用する:
+    ///  - 最高 ≥ 0.7 (REC 中に「選択中」と見なす値。旧ゲート 0.4 では選択枠の無いスクショでも磁石 0.6 で成功していた)
+    ///  - 3 窓とも ≥ 0.4 (選択していない枠の角も見つかった)
+    ///  - 隣の行と半行以上離れている (窓が重なる端末で 2 つの窓が同じ角を拾っていない。iPad で発生)
+    private func partyCalInDefaultWindows(scene: UIImage, tpl: UIImage) -> PartyCalResult? {
+        let sceneW = scene.size.width, sceneH = scene.size.height
+        let widthRef = sceneW / 1080.0
+        var best: (rows: [NakamonMatchLocation], ms: CGFloat)? = nil
+        for ms in Self.autoCalMicroScales {
+            let t = resizedImage(tpl, by: widthRef * ms)
+            let rows = CalibrationDefaults.partySelectROIs.compactMap { def in
+                matchInRect(scene: scene, tpl: t, cx: sceneW * def.centerXRatio, cy: sceneH * def.centerYRatio,
+                            halfW: sceneW * 0.12, upH: sceneH * 0.125, downH: sceneH * 0.044)
+            }
+            guard rows.count == 3 else { continue }
+            if best == nil || rows.map(\.score).reduce(0, +) > best!.rows.map(\.score).reduce(0, +) { best = (rows, ms) }
+        }
+        guard let b = best else { return nil }
+        let sorted = b.rows.sorted { $0.centerY < $1.centerY }
+        let pitch = CalibrationDefaults.partyRowPitchRef * widthRef * b.ms
+        let distinct = (0..<2).allSatisfy { abs(sorted[$0 + 1].centerY - sorted[$0].centerY) >= pitch / 2 }
+        let scores = sorted.map(\.score)
+        guard (scores.max() ?? 0) >= 0.7, (scores.min() ?? 0) >= 0.4, distinct else { return nil }
+        let focus = scores.indices.max { scores[$0] < scores[$1] } ?? 0
+        return PartyCalResult(points: sorted.map { CGPoint(x: $0.centerX, y: $0.centerY) }, scores: scores,
+                              scale: widthRef * b.ms, focusIndex: focus, rowPitchRatio: nil, failure: nil)
+    }
+
+    /// 段階 2: 選択中の枠の右上角を画像全体から探し、行間隔 400 × 拡大率 で残り 2 枠を決める。
+    /// 上の行に角 (≥ 0.4) が何段あるかで選択中の番号を判定。見えない行 (下部バーの下) は予測位置。
+    /// 選択中の角が 0.7 未満 (選択枠の無いスクショ・別の画面は 0.60〜0.61 止まり) なら失敗
+    private func partyCalByFocusedCorner(scene: UIImage, tpl: UIImage) -> PartyCalResult {
+        guard let found = findBestScaled(tpl, in: scene) else {
+            return PartyCalResult(points: [], scores: [], scale: 1, focusIndex: 0, rowPitchRatio: nil,
+                                  failure: "SELECT を検出できませんでした。")
+        }
+        guard found.loc.score >= 0.7 else {
+            return PartyCalResult(points: [], scores: [], scale: found.scale, focusIndex: 0, rowPitchRatio: nil,
+                                  failure: String(format: "選択中のパーティ (水色の枠) が見つかりません (最高 %.3f)。\nパーティを選んで水色の枠が付いた状態のスクショを使ってください。", found.loc.score))
+        }
+        let s = found.scale
+        let t = resizedImage(tpl, by: s)
+        let pitch = CGFloat(CalibrationDefaults.partyRowPitchRef) * s
+        let fx = found.loc.centerX, fy = found.loc.centerY
+        func corner(_ rowOffset: Int) -> NakamonMatchLocation? {
+            guard let r = matchInRect(scene: scene, tpl: t, cx: fx, cy: fy + CGFloat(rowOffset) * pitch,
+                                      halfW: 8 * s, upH: 0.15 * pitch, downH: 0.15 * pitch), r.score >= 0.4 else { return nil }
+            return r
+        }
+        var focusIndex = 0
+        while focusIndex < 2 && corner(-(focusIndex + 1)) != nil { focusIndex += 1 }
+        var points: [CGPoint] = []
+        var scores: [Double] = []
+        for i in 0..<3 {
+            let d = i - focusIndex
+            if d == 0 {
+                points.append(CGPoint(x: fx, y: fy)); scores.append(found.loc.score)
+            } else if let c = corner(d) {
+                points.append(CGPoint(x: c.centerX, y: c.centerY)); scores.append(c.score)
+            } else {
+                points.append(CGPoint(x: fx, y: fy + CGFloat(d) * pitch)); scores.append(-1)
+            }
+        }
+        return PartyCalResult(points: points, scores: scores, scale: s, focusIndex: focusIndex,
+                              rowPitchRatio: Double(pitch / scene.size.height), failure: nil)
     }
 
     /// 対戦じゅんび画面用の自動校正。
@@ -645,75 +703,43 @@ struct CalibrationView: View {
         beginAutoCal(kind: .vs)
 
         DispatchQueue.global(qos: .userInitiated).async {
-            // --- 1. VS 検出 (テンプレを scene スケール × マルチスケールでリサイズしてマッチング) ---
-            //   FM (通常) と MG (大会用) を別々に追跡し、それぞれの最高スコアを持つ。
-            //   MG の方が高ければ「大会用 VS をインポートした」= グランプリモード ON と判定する。
-            var bestFMOpt: NakamonMatchLocation? = nil
-            var bestMGOpt: NakamonMatchLocation? = nil
-            for ms in Self.autoCalMicroScales {
-                let vsFMScaled = self.templateScaledToScene(vsFM, scene: scene, microScale: ms)
-                let locFM = NakamonWrapper.findBestMatchLocation(inScene: scene, templateImg: vsFMScaled)
-                if bestFMOpt == nil || locFM.score > bestFMOpt!.score { bestFMOpt = locFM }
-                if let vsMG = vsMG {
-                    let vsMGScaled = self.templateScaledToScene(vsMG, scene: scene, microScale: ms)
-                    let locMG = NakamonWrapper.findBestMatchLocation(inScene: scene, templateImg: vsMGScaled)
-                    if bestMGOpt == nil || locMG.score > bestMGOpt!.score { bestMGOpt = locMG }
+            // --- 1. VS 検出 + 拡大率の実測 (26.12.1: 倍率 0.5〜2.5 を粗く → 最良の周辺を詳しく) ---
+            //   FM (通常) と MG (大会用) を別々に追跡し、MG の方が高ければ「大会用 VS をインポートした」= グランプリモード ON
+            let fm = self.findBestScaled(vsFM, in: scene)
+            let mg = vsMG.flatMap { self.findBestScaled($0, in: scene) }
+            let isTournament = (mg?.loc.score ?? -1) > (fm?.loc.score ?? -1)
+            guard let vs = isTournament ? mg : fm else {
+                DispatchQueue.main.async {
+                    isAutoCalibrating = false
+                    failAutoCal(kind: .vs, reason: "VS ロゴを検出できませんでした。")
                 }
+                return
             }
-            // 大会用 (MG) が通常 (FM) より高スコアなら大会 VS と判定。
-            let fmScore = bestFMOpt?.score ?? -1
-            let mgScore = bestMGOpt?.score ?? -1
-            let isTournament = mgScore > fmScore
-            let bestVSLoc: NakamonMatchLocation = isTournament ? bestMGOpt! : bestFMOpt!
+            let geomScale = self.geometryScale(measured: vs.scale, sceneWidth: scene.size.width)
 
-            // --- 2. 全モンスターテンプレをロード + scene スケールにリサイズ + キャッシュ ---
-            let scale = scene.size.width / 1080.0
+            // --- 2. 全モンスターテンプレを画面の拡大率にリサイズ + キャッシュ ---
             var resizedTemplates: [UIImage] = []
             var loadedIDs: [String] = []
             for entry in MonsterCatalog.all {
                 guard let path = Bundle.main.path(forResource: entry.id, ofType: "png", inDirectory: "templates"),
                       let img = UIImage(contentsOfFile: path) else { continue }
-                let target = CGSize(width: img.size.width * scale,
-                                    height: img.size.height * scale)
-                let format = UIGraphicsImageRendererFormat()
-                format.scale = 1.0
-                let renderer = UIGraphicsImageRenderer(size: target, format: format)
-                let resized = renderer.image { _ in
-                    img.draw(in: CGRect(origin: .zero, size: target))
-                }
-                resizedTemplates.append(resized)
+                resizedTemplates.append(self.resizedImage(img, by: geomScale))
                 loadedIDs.append(entry.id)
             }
             NakamonWrapper.cacheMonsterTemplates(resizedTemplates)
 
-            // --- 3. 各スロットで per-slot best-match を取得 ---
-            // 探索範囲: テンプレ 80×130 + 各辺余白 (X: ±60, Y: ±300+) で広めに
-            // iPhone SE 等の wider aspect 機種では味方行が default Y から大きく下にズレるため
-            // 縦方向の探索範囲を 700/2364 (約 30%) まで拡大して機種差を吸収する
-            let slotSearchW = 200.0 / 1080.0   // 1080-ref で 200px 幅
-            let slotSearchH = 700.0 / 2364.0   // 1080-ref で 700px 縦 (低解像度・wider aspect 端末も吸収)
-            let sceneW = scene.size.width
-            let sceneH = scene.size.height
-            var slotResults: [(ratioX: Double, ratioY: Double, score: Double, id: String)] = []
-            for roi in CalibrationDefaults.battlePrepMonsterROIs {
-                let cx = Int32(sceneW * roi.centerXRatio)
-                let cy = Int32(sceneH * roi.centerYRatio)
-                let w = Int32(sceneW * slotSearchW)
-                let h = Int32(sceneH * slotSearchH)
-                let match = NakamonWrapper.bestMonsterLocation(inRegion: scene,
-                                                                centerX: cx,
-                                                                centerY: cy,
-                                                                width: w,
-                                                                height: h)
-                let rx = Double(match.centerX) / Double(sceneW)
-                let ry = Double(match.centerY) / Double(sceneH)
-                let id: String = (match.index >= 0 && match.index < loadedIDs.count)
-                                 ? loadedIDs[match.index] : "?"
-                slotResults.append((rx, ry, match.score, id))
+            // --- 3. 各スロットを VS ロゴの位置から推定し、その近傍で best-match ---
+            // 26.12.1: 従来は既定位置の周りを 200×700 (1080 基準) で探していたが、VS ロゴから各モンスターまでの
+            // 位置関係 (ゲーム内 px) はスマホ・Fold・iPad・Android タブで ±3px 以内で一致するため、VS 基準に変更
+            let slotResults = self.monsterSlotsFromVS(scene: scene, vs: vs.loc, scale: geomScale) { cx, cy, w, h, _ in
+                let match = NakamonWrapper.bestMonsterLocation(inRegion: scene, centerX: cx, centerY: cy, width: w, height: h)
+                let id: String = (match.index >= 0 && match.index < loadedIDs.count) ? loadedIDs[match.index] : "?"
+                return (Double(match.centerX), Double(match.centerY), match.score, id)
             }
 
             DispatchQueue.main.async {
-                handleBattlePrepAutoCalResult(vsLocation: bestVSLoc,
+                handleBattlePrepAutoCalResult(vsLocation: vs.loc,
+                                              measuredScale: vs.scale,
                                               isTournament: isTournament,
                                               slotResults: slotResults,
                                               scene: scene)
@@ -721,7 +747,25 @@ struct CalibrationView: View {
         }
     }
 
+    /// VS ロゴの中心と拡大率から 8 スロットの推定位置を出し、各スロットの近傍を [search] で探す (26.12.1)。
+    /// 窓は 200×300 (ゲーム内 px)。推定は ±3px 精度なので、縦 700 の旧窓より狭くてよい
+    private func monsterSlotsFromVS(scene: UIImage, vs: NakamonMatchLocation, scale: CGFloat,
+                                    search: (Int32, Int32, Int32, Int32, Int) -> (Double, Double, Double, String))
+        -> [(ratioX: Double, ratioY: Double, score: Double, id: String)] {
+        let sceneW = Double(scene.size.width)
+        let sceneH = Double(scene.size.height)
+        let s = Double(scale)
+        return CalibrationDefaults.monsterOffsetsFromVS.enumerated().map { idx, off in
+            let cx = Double(vs.centerX) + off.dx * s
+            let cy = Double(vs.centerY) + off.dy * s
+            let r = search(Int32(cx), Int32(cy), Int32(200 * s), Int32(300 * s), idx)
+            // 見つからなければ (0.5 未満・未指定) VS 基準の推定位置を使う (既定位置よりずっと近い)
+            return r.2 >= 0.5 ? (r.0 / sceneW, r.1 / sceneH, r.2, r.3) : (cx / sceneW, cy / sceneH, r.2, r.3)
+        }
+    }
+
     private func handleBattlePrepAutoCalResult(vsLocation: NakamonMatchLocation,
+                                               measuredScale: CGFloat,
                                                isTournament: Bool,
                                                slotResults: [(ratioX: Double, ratioY: Double, score: Double, id: String)],
                                                scene: UIImage) {
@@ -743,10 +787,10 @@ struct CalibrationView: View {
         newVS.centerYRatio = clamp(vsY, 0, 1)
         newROIs.append(newVS)
 
-        // 各スロット位置を更新 (スコアが低い場合はデフォルト維持)
+        // 各スロット位置を更新 (26.12.1: スコアが低いスロットは VS 基準の推定位置。monsterSlotsFromVS が差し替え済み)
         for (i, defROI) in CalibrationDefaults.battlePrepMonsterROIs.enumerated() {
             var copy = defROI
-            if i < slotResults.count, slotResults[i].score >= 0.5 {
+            if i < slotResults.count {
                 copy.centerXRatio = clamp(slotResults[i].ratioX, 0, 1)
                 copy.centerYRatio = clamp(slotResults[i].ratioY, 0, 1)
             }
@@ -754,13 +798,15 @@ struct CalibrationView: View {
         }
         rois = newROIs
 
-        // VS カスタムテンプレを生成
+        // VS カスタムテンプレを生成。切り出しの大きさは画面の拡大率に合わせる (iPhone は従来どおり幅基準)
         let defaultVS = CalibrationDefaults.battlePrepVSROI
+        let nonWidthScale = CalibrationDefaults.nonWidthBasedScale(Double(measuredScale), imageWidth: sceneW)
+        vsMeasuredScale = Double(measuredScale)
         if let custom = generateCustomTemplate(scene: scene,
                                                matchCenterXRatio: vsX,
                                                matchCenterYRatio: vsY,
-                                               templateWidthRatio: defaultVS.widthRatio,
-                                               templateHeightRatio: defaultVS.heightRatio) {
+                                               templateWidthRatio: nonWidthScale.map { 242.0 * $0 / sceneW } ?? defaultVS.widthRatio,
+                                               templateHeightRatio: nonWidthScale.map { 148.0 * $0 / sceneH } ?? defaultVS.heightRatio) {
             CustomTemplateStore.save(custom, as: .vs)
             hasCustomTemplate = true
         }
@@ -814,62 +860,38 @@ struct CalibrationView: View {
         beginAutoCal(kind: .vs)
 
         DispatchQueue.global(qos: .userInitiated).async {
-            // --- 1. VS 検出 (マルチスケール、FM/MG 別追跡で大会判定) ---
-            var bestFMOpt: NakamonMatchLocation? = nil
-            var bestMGOpt: NakamonMatchLocation? = nil
-            for ms in Self.autoCalMicroScales {
-                let vsFMScaled = self.templateScaledToScene(vsFM, scene: scene, microScale: ms)
-                let locFM = NakamonWrapper.findBestMatchLocation(inScene: scene, templateImg: vsFMScaled)
-                if bestFMOpt == nil || locFM.score > bestFMOpt!.score { bestFMOpt = locFM }
-                if let vsMG = vsMG {
-                    let vsMGScaled = self.templateScaledToScene(vsMG, scene: scene, microScale: ms)
-                    let locMG = NakamonWrapper.findBestMatchLocation(inScene: scene, templateImg: vsMGScaled)
-                    if bestMGOpt == nil || locMG.score > bestMGOpt!.score { bestMGOpt = locMG }
+            // --- 1. VS 検出 + 拡大率の実測 (通常の自動校正と同じ。FM/MG 別追跡で大会判定) ---
+            let fm = self.findBestScaled(vsFM, in: scene)
+            let mg = vsMG.flatMap { self.findBestScaled($0, in: scene) }
+            let isTournament = (mg?.loc.score ?? -1) > (fm?.loc.score ?? -1)
+            guard let vs = isTournament ? mg : fm else {
+                DispatchQueue.main.async {
+                    isAutoCalibrating = false
+                    failAutoCal(kind: .vs, reason: "VS ロゴを検出できませんでした。")
                 }
+                return
             }
-            let isTournament = (bestMGOpt?.score ?? -1) > (bestFMOpt?.score ?? -1)
-            let bestVSLoc = isTournament ? bestMGOpt! : bestFMOpt!
+            let geomScale = self.geometryScale(measured: vs.scale, sceneWidth: scene.size.width)
 
-            // --- 2. 各スロットを 1-vs-1 で検索 ---
-            // 探索範囲は通常 auto-cal と同じ (X ±100, Y ±350 ぶん) — 詳細校正でも広めに取る
-            let slotSearchW = 200.0 / 1080.0
-            let slotSearchH = 700.0 / 2364.0
-            let sceneW = scene.size.width
-            let sceneH = scene.size.height
-            // テンプレも各スロットでマルチスケール探索
-            var slotResults: [(ratioX: Double, ratioY: Double, score: Double, id: String)] = []
-            for (slotIdx, defROI) in CalibrationDefaults.battlePrepMonsterROIs.enumerated() {
-                guard let monsterId = slotIds[slotIdx],
-                      let baseTpl = monsterImages[monsterId] else {
-                    slotResults.append((defROI.centerXRatio, defROI.centerYRatio, 0, "?"))
-                    continue
+            // --- 2. 各スロットを VS 基準の推定位置の近傍で、指定モンスター 1 体と 1-vs-1 で検索 ---
+            let slotResults = self.monsterSlotsFromVS(scene: scene, vs: vs.loc, scale: geomScale) { cx, cy, w, h, slotIdx in
+                guard let monsterId = slotIds[slotIdx], let baseTpl = monsterImages[monsterId] else {
+                    return (Double(cx), Double(cy), 0, "?")
                 }
-                let cx = Int32(sceneW * defROI.centerXRatio)
-                let cy = Int32(sceneH * defROI.centerYRatio)
-                let w = Int32(sceneW * slotSearchW)
-                let h = Int32(sceneH * slotSearchH)
-                // マルチスケールで最良位置
                 var bestLoc: NakamonMatchLocation? = nil
                 for ms in Self.autoCalMicroScales {
-                    let scaledTpl = self.templateScaledToScene(baseTpl, scene: scene, microScale: ms)
-                    let loc = NakamonWrapper.findSpecificMonsterLocation(
-                        inRegion: scene,
-                        templateImg: scaledTpl,
-                        centerX: cx, centerY: cy,
-                        width: w, height: h
-                    )
-                    if bestLoc == nil || loc.score > bestLoc!.score {
-                        bestLoc = loc
-                    }
+                    let scaledTpl = self.resizedImage(baseTpl, by: geomScale * ms)
+                    let loc = NakamonWrapper.findSpecificMonsterLocation(inRegion: scene, templateImg: scaledTpl,
+                                                                          centerX: cx, centerY: cy, width: w, height: h)
+                    if bestLoc == nil || loc.score > bestLoc!.score { bestLoc = loc }
                 }
                 let loc = bestLoc!
-                let rx = Double(loc.centerX) / Double(sceneW)
-                let ry = Double(loc.centerY) / Double(sceneH)
-                slotResults.append((rx, ry, loc.score, monsterId))
+                return (Double(loc.centerX), Double(loc.centerY), loc.score, monsterId)
             }
 
             DispatchQueue.main.async {
-                handleBattlePrepAutoCalResult(vsLocation: bestVSLoc,
+                handleBattlePrepAutoCalResult(vsLocation: vs.loc,
+                                              measuredScale: vs.scale,
                                               isTournament: isTournament,
                                               slotResults: slotResults,
                                               scene: scene)
@@ -898,57 +920,101 @@ struct CalibrationView: View {
     /// 中央の 1.0 が含まれるため、Pixel 系・modern iPhone では従来同等のスコアになる。
     private static let autoCalMicroScales: [CGFloat] = [0.85, 0.95, 1.0, 1.10, 1.20]
 
-    private func handleAutoCalibrationResult(locations: [NakamonMatchLocation],
-                                             scene: UIImage) {
+    private func handlePartyCalResult(_ result: PartyCalResult, scene: UIImage) {
         defer { isAutoCalibrating = false }
-
-        guard locations.count == 3 else {
-            failAutoCal(kind: .select, reason: "SELECT を 3 つ検出できませんでした (検出 \(locations.count) 件)。")
+        if let failure = result.failure {
+            failAutoCal(kind: .select, reason: failure)
             return
         }
-        // 最高スコア (= 水色 SELECT) チェック
-        let bestScore = locations.map(\.score).max() ?? 0
-        guard bestScore >= 0.4 else {
-            failAutoCal(kind: .select, reason: String(format: "SELECT 検出スコアが低すぎます (最高 %.3f)", bestScore))
-            return
-        }
-
-        // Y で昇順ソート → P1/P2/P3 の順に割り当て
-        let sorted = locations.sorted { $0.centerY < $1.centerY }
         let sceneW = Double(scene.size.width)
         let sceneH = Double(scene.size.height)
         let defaults = CalibrationDefaults.partySelectROIs
-
-        var newROIs: [CalibrationROI] = []
-        for (i, loc) in sorted.enumerated() {
+        rois = result.points.enumerated().map { i, p in
             var copy = defaults[i]
-            copy.centerXRatio = clamp(Double(loc.centerX) / sceneW, 0, 1)
-            copy.centerYRatio = clamp(Double(loc.centerY) / sceneH, 0, 1)
-            newROIs.append(copy)
+            copy.centerXRatio = clamp(Double(p.x) / sceneW, 0, 1)
+            copy.centerYRatio = clamp(Double(p.y) / sceneH, 0, 1)
+            return copy
         }
-        rois = newROIs
+        partyRowPitchRatio = result.rowPitchRatio
 
-        // 水色 SELECT (最高スコア位置) からカスタムテンプレを生成
-        if let bestIdx = locations.indices.max(by: { locations[$0].score < locations[$1].score }) {
-            let best = locations[bestIdx]
-            let bestX = Double(best.centerX) / sceneW
-            let bestY = Double(best.centerY) / sceneH
-            if let custom = generateCustomTemplate(scene: scene,
-                                                   matchCenterXRatio: bestX,
-                                                   matchCenterYRatio: bestY,
-                                                   templateWidthRatio: defaults[0].widthRatio,
-                                                   templateHeightRatio: defaults[0].heightRatio) {
-                CustomTemplateStore.save(custom, as: .select)
-                hasCustomTemplate = true
-            }
+        // 選択中 (水色) の角からカスタムテンプレを生成。大きさは画面の拡大率に合わせる (iPhone は従来の既定比率)
+        let focus = result.points[result.focusIndex]
+        let nonWidthScale = CalibrationDefaults.nonWidthBasedScale(Double(result.scale), imageWidth: sceneW)
+        if let custom = generateCustomTemplate(scene: scene,
+                                               matchCenterXRatio: Double(focus.x) / sceneW,
+                                               matchCenterYRatio: Double(focus.y) / sceneH,
+                                               templateWidthRatio: nonWidthScale.map { 50.0 * $0 / sceneW } ?? defaults[0].widthRatio,
+                                               templateHeightRatio: nonWidthScale.map { 50.0 * $0 / sceneH } ?? defaults[0].heightRatio) {
+            CustomTemplateStore.save(custom, as: .select)
+            hasCustomTemplate = true
         }
 
         recomputeScores()
-        let scoreList = locations.sorted { $0.centerY < $1.centerY }
-                                 .enumerated()
-                                 .map { String(format: "P%d %.3f", $0.offset + 1, $0.element.score) }
-                                 .joined(separator: ", ")
-        completeAutoCal(message: "自動校正完了\n\(scoreList)")
+        let scoreList = result.scores.enumerated()
+            .map { $0.element >= 0 ? String(format: "P%d %.3f", $0.offset + 1, $0.element) : "P\($0.offset + 1) 外挿" }
+            .joined(separator: ", ")
+        let note = result.rowPitchRatio != nil ? "\n(全体探索・選択中 P\(result.focusIndex + 1))" : ""
+        completeAutoCal(message: "自動校正完了\n\(scoreList)\(note)")
+    }
+
+    // MARK: - 26.12.1 画面の拡大率の実測 (Android BattleAnalyzer と同じ方式)
+
+    /// 画像を倍率 scale でリサイズ (format.scale = 1 で画素数どおり)
+    private func resizedImage(_ image: UIImage, by scale: CGFloat) -> UIImage {
+        let target = CGSize(width: max(1, image.size.width * scale), height: max(1, image.size.height * scale))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+    }
+
+    /// scene の矩形内 (テンプレ中心が入る範囲: 中心 cx,cy から左右 halfW・上 upH・下 downH) で tpl を照合する。
+    /// カラー・正規化なし (findBestMatchLocation を切り出し画像に当てる)。座標は scene の画素で返す
+    private func matchInRect(scene: UIImage, tpl: UIImage, cx: CGFloat, cy: CGFloat,
+                             halfW: CGFloat, upH: CGFloat, downH: CGFloat) -> NakamonMatchLocation? {
+        guard let cg = scene.cgImage else { return nil }
+        let tw = tpl.size.width, th = tpl.size.height
+        let x0 = max(0, cx - halfW - tw / 2), y0 = max(0, cy - upH - th / 2)
+        let x1 = min(CGFloat(cg.width), cx + halfW + tw / 2), y1 = min(CGFloat(cg.height), cy + downH + th / 2)
+        let rect = CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0).integral
+        guard tw >= 4, rect.width > tw, rect.height > th, let crop = cg.cropping(to: rect) else { return nil }
+        let loc = NakamonWrapper.findBestMatchLocation(inScene: UIImage(cgImage: crop), templateImg: tpl)
+        return NakamonMatchLocation(centerX: rect.minX + loc.centerX, centerY: rect.minY + loc.centerY, score: loc.score)
+    }
+
+    /// 画像全体から base (1080 基準のテンプレ) の最良位置と倍率を探す。
+    /// 粗: 1/2 縮小画像で飛び飛びの倍率 (+ 従来の「幅/1080 × 微調整」)、精: 最良の倍率の周辺 ×0.90〜1.10 (0.025 刻み) を原寸の近傍で。
+    /// iPad では表示倍率 (1.02) が「幅/1080」(1.32) と違い、従来の倍率では VS・モンスターを正しく照合できなかった
+    private func findBestScaled(_ base: UIImage, in scene: UIImage) -> (loc: NakamonMatchLocation, scale: CGFloat)? {
+        let half = resizedImage(scene, by: 0.5)
+        let widthRef = scene.size.width / 1080.0
+        let coarse: [CGFloat] = [0.5, 0.7, 0.9, 1.0, 1.1, 1.3, 1.5, 1.7, 1.9, 2.1, 2.3, 2.5]
+            + Self.autoCalMicroScales.map { widthRef * $0 }
+        var best: (score: Double, scale: CGFloat, x: CGFloat, y: CGFloat)? = nil
+        for sc in coarse {
+            let t = resizedImage(base, by: sc * 0.5)
+            guard t.size.width >= 8, t.size.width < half.size.width, t.size.height < half.size.height else { continue }
+            let loc = NakamonWrapper.findBestMatchLocation(inScene: half, templateImg: t)
+            if best == nil || loc.score > best!.score { best = (loc.score, sc, loc.centerX * 2, loc.centerY * 2) }
+        }
+        guard let c = best else { return nil }
+        var fine: (loc: NakamonMatchLocation, scale: CGFloat)? = nil
+        for i in 0...8 {
+            let sc = c.scale * (0.90 + 0.025 * CGFloat(i))
+            let t = resizedImage(base, by: sc)
+            guard let loc = matchInRect(scene: scene, tpl: t, cx: c.x, cy: c.y,
+                                        halfW: t.size.width * 0.5, upH: t.size.height * 0.5, downH: t.size.height * 0.5) else { continue }
+            if fine == nil || loc.score > fine!.loc.score { fine = (loc, sc) }
+        }
+        return fine
+    }
+
+    /// 校正の幾何 (枠の配置・切り出しの大きさ) に使う倍率。実測値が「幅/1080」と 5% 以内 (iPhone) なら従来の幅基準を使い、
+    /// 結果を従来と同じにする。違えば (iPad など) 実測値
+    private func geometryScale(measured: CGFloat, sceneWidth: CGFloat) -> CGFloat {
+        CalibrationDefaults.nonWidthBasedScale(Double(measured), imageWidth: Double(sceneWidth)).map { CGFloat($0) }
+            ?? sceneWidth / 1080.0
     }
 
     // MARK: - 16:9 (iPhone SE 系) 固定レイアウト校正
@@ -1004,6 +1070,7 @@ struct CalibrationView: View {
             return
         }
         rois = defaults
+        partyRowPitchRatio = nil   // 16:9 は専用の帯域窓 (CalibrationDefaults の 16:9 プロファイル) を使う
         if let custom = generateCustomTemplate(scene: scene,
                                                matchCenterXRatio: defaults[focusedIdx].centerXRatio,
                                                matchCenterYRatio: defaults[focusedIdx].centerYRatio,

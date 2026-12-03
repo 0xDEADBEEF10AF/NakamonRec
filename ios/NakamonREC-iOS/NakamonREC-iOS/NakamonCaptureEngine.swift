@@ -112,6 +112,12 @@ nonisolated final class NakamonCaptureEngine: @unchecked Sendable {
     /// VS_FM=通常、VS_MG=大会用。どのテンプレでマッチしたかで戦闘が大会戦かを判定する
     /// (二段ゲートの1段目。モードを切り忘れても通常戦の勝利画面を誤記録しない)。
     private var vsIsTournament: [Bool] = []
+    // 校正スクショから切り出したカスタムテンプレか (26.12.1)。カスタムは 1080 幅基準に正規化してあるので
+    // 実行時は「幅 / 1080」で戻し、同梱テンプレだけ VS 校正の実測倍率で拡大縮小する
+    private var vsIsCustom: [Bool] = []
+    private var selectIsCustom = false
+    private var winIsCustom = false
+    private var loseIsCustom = false
     private var winLogo: UIImage?
     private var loseLogo: UIImage?
     private var selectLogo: UIImage?
@@ -278,8 +284,10 @@ nonisolated final class NakamonCaptureEngine: @unchecked Sendable {
         // (Android `BattleAnalyzer.isVsDetected()` と同じ多段検出パターン)。
         var vsList: [UIImage] = []
         var vsTournamentFlags: [Bool] = []
+        var vsCustomFlags: [Bool] = []
         if let custom = loadCustomTemplate(.vs) {
             vsList.append(custom)
+            vsCustomFlags.append(true)
             // custom が大会用 VS で校正されている場合のみ大会用扱い (Phase 3 が GrandPrixMode で管理)
             vsTournamentFlags.append(GrandPrixMode.isEnabled)
             logger.log("✅ VS custom テンプレをロード")
@@ -287,6 +295,7 @@ nonisolated final class NakamonCaptureEngine: @unchecked Sendable {
         }
         if let fm = loadBaseTemplate("VS_FM") {
             vsList.append(fm)
+            vsCustomFlags.append(false)
             vsTournamentFlags.append(false)
             logger.log("✅ VS_FM.png loaded")
         } else {
@@ -294,6 +303,7 @@ nonisolated final class NakamonCaptureEngine: @unchecked Sendable {
         }
         if let mg = loadBaseTemplate("VS_MG") {
             vsList.append(mg)
+            vsCustomFlags.append(false)
             vsTournamentFlags.append(true)
             logger.log("✅ VS_MG.png loaded")
         } else {
@@ -301,10 +311,15 @@ nonisolated final class NakamonCaptureEngine: @unchecked Sendable {
         }
         vsLogos = vsList
         vsIsTournament = vsTournamentFlags
+        vsIsCustom = vsCustomFlags
+        selectIsCustom = false
+        winIsCustom = false
+        loseIsCustom = false
 
         // SELECT (カスタム優先)
         if let custom = loadCustomTemplate(.select) {
             selectLogo = custom
+            selectIsCustom = true
             logger.log("✅ SELECT custom テンプレを使用")
             BattleLogger.append("✅ SELECT custom テンプレを使用")
         } else if let base = loadBaseTemplate("SELECT") {
@@ -318,6 +333,7 @@ nonisolated final class NakamonCaptureEngine: @unchecked Sendable {
         // WIN (カスタム優先)
         if let custom = loadCustomTemplate(.win) {
             winLogo = custom
+            winIsCustom = true
             logger.log("✅ WIN custom テンプレを使用")
             BattleLogger.append("✅ WIN custom テンプレを使用")
         } else if let base = loadBaseTemplate("WIN") {
@@ -330,6 +346,7 @@ nonisolated final class NakamonCaptureEngine: @unchecked Sendable {
         // LOSE (カスタム優先)
         if let custom = loadCustomTemplate(.lose) {
             loseLogo = custom
+            loseIsCustom = true
             logger.log("✅ LOSE custom テンプレを使用")
             BattleLogger.append("✅ LOSE custom テンプレを使用")
         } else if let base = loadBaseTemplate("LOSE") {
@@ -367,10 +384,29 @@ nonisolated final class NakamonCaptureEngine: @unchecked Sendable {
     }
 
     /// 初回フレーム到着時、フレーム幅に合わせて全テンプレートを1回だけリサイズする
-    private func calibrateTemplates(forFrameWidth frameWidth: CGFloat) {
+    private func calibrateTemplates(forFrameWidth frameWidth: CGFloat, frameHeight: CGFloat) {
         let scale = frameWidth / templateReferenceWidth
         logger.log("Calibrating templates: frameWidth=\(Int(frameWidth)), scale=\(scale, format: .fixed(precision: 3))")
         BattleLogger.append(String(format: "校正完了 frame幅=%d scale=%.3f", Int(frameWidth), scale))
+        // 26.12.1: 同梱テンプレ (モンスター・ベースの VS/SELECT/WIN/LOSE) は VS 校正の実測倍率で拡大縮小する。
+        // iPad などでは「幅 / 1080」(1.32) と実際の表示倍率 (1.02) が違い、モンスターを識別できなかった。
+        // iPhone は実測値が幅基準と 5% 以内なので nil → 従来どおり
+        let measured = calibrationConfig.measuredScale(forFrameWidth: Double(frameWidth)).map { CGFloat($0) }
+        let bundledScale = measured ?? scale
+        if let measured {
+            BattleLogger.append(String(format: "📐 実測倍率を使用 %.3f (幅基準 %.3f)", measured, scale))
+        }
+        // 校正スクショと取り込み画面の形 (縦横比) が違えば記録する。校正位置は画像に対する比率なので
+        // 画面の形が変わると位置がずれる (Android と同じ 1%: 縦横比の丸め誤差を除く幅)
+        if let shotW = calibrationConfig.vsScreenshotWidth, let shotH = calibrationConfig.vsScreenshotHeight,
+           shotW > 0, shotH > 0, frameWidth > 0, frameHeight > 0 {
+            let shotAspect = shotW / shotH
+            let frameAspect = Double(frameWidth / frameHeight)
+            if abs(frameAspect / shotAspect - 1.0) > 0.01 {
+                BattleLogger.append(String(format: "⚠️ 画面の形が校正時と違う: 校正スクショ %.0fx%.0f / 取り込み %.0fx%.0f",
+                                           shotW, shotH, Double(frameWidth), Double(frameHeight)))
+            }
+        }
         // ユーザーがカスタム閾値を設定している場合は記録 (サポート時の切り分け補助)
         if DetectionThresholdsConfig.isCustomized {
             BattleLogger.append(String(format: "⚙ カスタム閾値適用 VS=%.2f WIN=%.2f LOSE=%.2f",
@@ -379,11 +415,13 @@ nonisolated final class NakamonCaptureEngine: @unchecked Sendable {
                                        DetectionThresholdsConfig.loseThreshold))
         }
 
-        vsLogos = vsLogos.map { resizeImage($0, scale: scale) }
-        winLogo = winLogo.map { resizeImage($0, scale: scale) }
-        loseLogo = loseLogo.map { resizeImage($0, scale: scale) }
-        selectLogo = selectLogo.map { resizeImage($0, scale: scale) }
-        monsterTemplates = monsterTemplates.map { resizeImage($0, scale: scale) }
+        vsLogos = vsLogos.enumerated().map { i, img in
+            resizeImage(img, scale: (i < vsIsCustom.count && vsIsCustom[i]) ? scale : bundledScale)
+        }
+        winLogo = winLogo.map { resizeImage($0, scale: winIsCustom ? scale : bundledScale) }
+        loseLogo = loseLogo.map { resizeImage($0, scale: loseIsCustom ? scale : bundledScale) }
+        selectLogo = selectLogo.map { resizeImage($0, scale: selectIsCustom ? scale : bundledScale) }
+        monsterTemplates = monsterTemplates.map { resizeImage($0, scale: bundledScale) }
 
         // C++ 側にもモンスターテンプレを cv::Mat で 1 回だけ変換してキャッシュ
         // (Android と統一: runtime は単一スケール。SE3 のような特殊端末は将来 TODO ③ の詳細校正で個別救済)
@@ -488,7 +526,7 @@ nonisolated final class NakamonCaptureEngine: @unchecked Sendable {
         if !didCalibrate {
             didCalibrate = true
             logger.log("Frame size: \(Int(uiImage.size.width))x\(Int(uiImage.size.height))")
-            calibrateTemplates(forFrameWidth: uiImage.size.width)
+            calibrateTemplates(forFrameWidth: uiImage.size.width, frameHeight: uiImage.size.height)
         }
 
         // グランプリ: WIN/LOSE 後のレーティング画面待ち (大会モード時のみ発生)。
@@ -614,10 +652,7 @@ nonisolated final class NakamonCaptureEngine: @unchecked Sendable {
             BattleLogger.append("16:9 プロファイル適用 (パーティ判定を帯域窓に切替)")
         }
         for (i, roi) in rois.enumerated() {
-            let upRatio = is16x9 ? CalibrationDefaults.partyScrollAllowanceVRatio16x9
-                                 : roi.searchVMarginRatio + CalibrationDefaults.partyScrollAllowanceVRatio
-            let downRatio = is16x9 ? CalibrationDefaults.partyDownMarginVRatio16x9
-                                   : roi.searchVMarginRatio
+            let (upRatio, downRatio) = partyWindowRatios(roi: roi, is16x9: is16x9)
             let cx = Int32(w * roi.centerXRatio)
             let cy = Int32(h * (roi.centerYRatio - (upRatio - downRatio) / 2))
             let hMargin = Int32(w * roi.searchHMarginRatio)
@@ -663,6 +698,19 @@ nonisolated final class NakamonCaptureEngine: @unchecked Sendable {
         }
     }
 
+    /// パーティ選択の探索窓 (上・下、フレーム高さに対する比率)。
+    /// 26.12.1: 全体探索で校正した端末 (行間隔あり) は、スクロールで角が上へ動く範囲を覆う帯にする
+    /// (16:9 帯域窓の一般化。上 0.90 / 下 0.05 × 行間隔、Android と同値)
+    private func partyWindowRatios(roi: CalibrationROI, is16x9: Bool) -> (up: Double, down: Double) {
+        if let pitch = calibrationConfig.partyRowPitchRatio, pitch > 0 {
+            return (pitch * CalibrationDefaults.partyBandUp, pitch * CalibrationDefaults.partyBandDown)
+        }
+        if is16x9 {
+            return (CalibrationDefaults.partyScrollAllowanceVRatio16x9, CalibrationDefaults.partyDownMarginVRatio16x9)
+        }
+        return (roi.searchVMarginRatio + CalibrationDefaults.partyScrollAllowanceVRatio, roi.searchVMarginRatio)
+    }
+
     /// パーティ選択 3 box ぶんの ROI を p0/p1/p2.png として書き出し、metadata の partyScores を更新する。
     /// - fileSuffix: "_cand" を渡すと p0_cand.png 等に書く (P? 診断の候補画像)。scores が nil なら metadata は触らない
     private func saveMatchingScorePartySnapshots(scene: UIImage,
@@ -676,10 +724,7 @@ nonisolated final class NakamonCaptureEngine: @unchecked Sendable {
         // スクロール時のヒット位置もサムネに写るよう、同じ「上方向シフト窓」で保存
         let is16x9 = CalibrationDefaults.isWide16x9(width: Double(w), height: Double(h))
         for (i, roi) in rois.enumerated() {
-            let upRatio = is16x9 ? CalibrationDefaults.partyScrollAllowanceVRatio16x9
-                                 : roi.searchVMarginRatio + CalibrationDefaults.partyScrollAllowanceVRatio
-            let downRatio = is16x9 ? CalibrationDefaults.partyDownMarginVRatio16x9
-                                   : roi.searchVMarginRatio
+            let (upRatio, downRatio) = partyWindowRatios(roi: roi, is16x9: is16x9)
             let path = MatchingScoreSnapshot.path(forFile: "p\(i)\(fileSuffix).png")
             let cx = Int32(w * roi.centerXRatio)
             let cy = Int32(h * (roi.centerYRatio - (upRatio - downRatio) / 2))

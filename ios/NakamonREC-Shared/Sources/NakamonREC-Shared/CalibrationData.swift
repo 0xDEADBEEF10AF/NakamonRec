@@ -42,16 +42,41 @@ public struct CalibrationConfig: Codable, Sendable {
     public var winROI: CalibrationROI
     public var loseROI: CalibrationROI
 
+    /// 26.12.1: VS 画面の校正で実測したゲーム画面の拡大率 (校正スクショ上の値) と、そのスクショの寸法。
+    /// ゲームは「スマホ幅の列」を拡大率 s で描くため、iPad などでは s が「画面幅 / 1080」と一致しない
+    /// (iPad 実測 1.02 / 幅基準 1.32)。nil = 未計測 (旧データ。従来の計算のまま)
+    public var vsMeasuredScale: Double?
+    public var vsScreenshotWidth: Double?
+    public var vsScreenshotHeight: Double?
+    /// 26.12.1: パーティ選択を全体探索で校正したときの行間隔 (校正スクショの高さに対する比率)。
+    /// REC 中はスクロールを覆う帯域窓に使う。nil = 従来の窓 (iPhone・旧データ)
+    public var partyRowPitchRatio: Double?
+
     public init(partySelectROIs: [CalibrationROI],
                 battlePrepVSROI: CalibrationROI,
                 battlePrepMonsterROIs: [CalibrationROI],
                 winROI: CalibrationROI,
-                loseROI: CalibrationROI) {
+                loseROI: CalibrationROI,
+                vsMeasuredScale: Double? = nil,
+                vsScreenshotWidth: Double? = nil,
+                vsScreenshotHeight: Double? = nil,
+                partyRowPitchRatio: Double? = nil) {
         self.partySelectROIs = partySelectROIs
         self.battlePrepVSROI = battlePrepVSROI
         self.battlePrepMonsterROIs = battlePrepMonsterROIs
         self.winROI = winROI
         self.loseROI = loseROI
+        self.vsMeasuredScale = vsMeasuredScale
+        self.vsScreenshotWidth = vsScreenshotWidth
+        self.vsScreenshotHeight = vsScreenshotHeight
+        self.partyRowPitchRatio = partyRowPitchRatio
+    }
+
+    /// VS 校正の実測倍率を、幅 [frameWidth] の画像での拡大率に換算する。
+    /// nil = 従来の計算 (幅 / 1080) を使う (未計測の旧データ・iPhone のように幅基準と 5% 以内で一致する端末)
+    public func measuredScale(forFrameWidth frameWidth: Double) -> Double? {
+        guard let s = vsMeasuredScale, let shotW = vsScreenshotWidth, shotW > 0, frameWidth > 0 else { return nil }
+        return CalibrationDefaults.nonWidthBasedScale(s * frameWidth / shotW, imageWidth: frameWidth)
     }
 }
 
@@ -119,6 +144,30 @@ public enum CalibrationDefaults {
     public static let partyScrollAllowanceVRatio16x9 = 225.0 / 1334.0
     /// 16:9 の実行時下方向マージン。帯域同士の緩衝 (~0.04H) を保つためバウンス吸収ぶんのみ
     public static let partyDownMarginVRatio16x9 = 15.0 / 1334.0
+
+    // MARK: - 画面の拡大率 (26.12.1、Android と同値)
+
+    /// 幅 [imageWidth] の画像での拡大率 [scale] が「幅 / 1080」と 5% 以内なら nil (従来の計算を使う)。
+    /// 5% = 実測の刻み 2.5% の倍。これより大きいずれは iPad (1.32→1.02) などの別物
+    public static func nonWidthBasedScale(_ scale: Double, imageWidth: Double) -> Double? {
+        guard imageWidth > 0 else { return nil }
+        let widthBased = imageWidth / 1080.0
+        return abs(scale / widthBased - 1.0) <= 0.05 ? nil : scale
+    }
+
+    /// VS ロゴ (VS_FM) の中心から各モンスター中心までのずれ (ゲーム内 px、1080 幅基準)。
+    /// スマホ・Fold 全画面/分割・iPad・Android タブの 5 配置で ±3px 以内 (2026-12-03 実測)。並びは [自分 0〜3, 相手 0〜3]
+    public static let monsterOffsetsFromVS: [(dx: Double, dy: Double)] = [
+        (-343, 376), (-148, 376), (46, 376), (241, 376),
+        (-338, -343), (-144, -343), (50, -343), (245, -343)
+    ]
+
+    /// パーティ枠の行間隔 (ゲーム内 px)。スマホ・iPad・Android タブで 389〜400 を実測
+    public static let partyRowPitchRef = 400.0
+    /// 全体探索で校正した端末の帯域窓 (行間隔に対する比率)。最大スクロール = 行間隔の 0.859 倍
+    /// (SE3 225/262・Android タブ 334/389 で一致) を上で覆い、上下合計 0.95 で隣の行と重ならない
+    public static let partyBandUp = 0.90
+    public static let partyBandDown = 0.05
 
     // 対戦じゅんびの VS ロゴ (VS_FM 242×148 を Pixel 10 Pro 1080 基準)
     public static let battlePrepVSROI = CalibrationROI(
@@ -228,9 +277,13 @@ public enum CalibrationStore {
         switch screen {
         case .partySelect: cfg.partySelectROIs = wide16x9 ? CalibrationDefaults.partySelectROIs16x9
                                                           : CalibrationDefaults.partySelectROIs
+            cfg.partyRowPitchRatio = nil
         case .battlePrep:
             cfg.battlePrepVSROI = CalibrationDefaults.battlePrepVSROI
             cfg.battlePrepMonsterROIs = CalibrationDefaults.battlePrepMonsterROIs
+            cfg.vsMeasuredScale = nil
+            cfg.vsScreenshotWidth = nil
+            cfg.vsScreenshotHeight = nil
         case .win:  cfg.winROI = CalibrationDefaults.winROI
         case .lose: cfg.loseROI = CalibrationDefaults.loseROI
         }
