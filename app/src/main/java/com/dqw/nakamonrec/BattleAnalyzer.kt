@@ -79,6 +79,11 @@ class BattleAnalyzer(private val monsterMaster: List<MonsterData>) {
         const val THRESHOLD_MAX = 0.8
         private const val MONSTER_THRESHOLD = 0.7
         private const val PARTY_THRESHOLD = 0.7
+        // パーティ枠の行間隔 (ゲーム内 px、1080 幅基準)。スマホ・iPad・Android タブで 389〜400 を実測 (26.12.1)
+        private const val PARTY_ROW_PITCH_REF = 400.0
+        // 帯域窓 (行間隔に対する比率)。最大スクロール 0.859 を上で覆い、上下合計 0.95 で隣と重ならない
+        private const val PARTY_BAND_UP = 0.90
+        private const val PARTY_BAND_DOWN = 0.05
         private const val CANDIDATE_COUNT = 10 // Top-10 追跡
         private const val FALLBACK_THRESHOLD = 0.7 // Frame 1 がこれ未満なら次フレームもフルスキャン
         // 識別閾値 (MONSTER_THRESHOLD=0.7) に合わせる。
@@ -699,119 +704,184 @@ class BattleAnalyzer(private val monsterMaster: List<MonsterData>) {
         return newData
     }
 
-    fun autoCalibrateParty(sceneBitmap: Bitmap): Pair<List<BoxConfig>, Float>? {
+    /** パーティ選択の自動校正結果。[rowPitchPx] は全体探索 (段階 2) で決めたときの行間隔 (校正スクショ px)。null = 従来の窓で決めた */
+    data class PartyCalibration(val boxes: List<BoxConfig>, val uiScale: Float, val rowPitchPx: Int?, val focusIndex: Int)
+
+    /**
+     * パーティ選択の自動校正 (26.12.1 で 2 段構え)。
+     *  段階 1: 従来の「既定位置の近傍 3 窓」。スマホではこれで決まり、結果は従来と同じ。
+     *  段階 2: 段階 1 が成立しないとき (フォルダブル・タブレット・分割画面) に、選択中の枠の右上角を
+     *          画像全体から探し、行間隔 400 × 拡大率 で残り 2 枠を決める。
+     * 照合はカラー。グレースケールでは選択していない角も 0.76〜0.79 になり、選択中 (0.98) と区別できず
+     * P1 と P2 が同じ枠に乗る誤校正が起きていた (Fold 分割・タブレット・iPad のスクショで再現)。
+     * カラーなら選択中 0.98 / 選択していない角・磁石 ≤ 0.63 (7 枚で実測)。
+     */
+    fun autoCalibrateParty(sceneBitmap: Bitmap): PartyCalibration? {
         val standardTpl = partySelectTemplate ?: return null
-        val customTpl = partyCustomTemplate
 
-        val fullMat = Mat()
-        Utils.bitmapToMat(sceneBitmap, fullMat)
-        val grayScene = Mat()
-        Imgproc.cvtColor(fullMat, grayScene, Imgproc.COLOR_RGBA2GRAY)
+        val rgba = Mat()
+        Utils.bitmapToMat(sceneBitmap, rgba)
+        val scene = Mat()
+        Imgproc.cvtColor(rgba, scene, Imgproc.COLOR_RGBA2RGB)
+        rgba.release()
 
-        val sceneW = grayScene.cols()
-        val sceneH = grayScene.rows()
-        val standardWidth = standardTpl.cols().toDouble()
+        try {
+            val windowResult = calibratePartyInDefaultWindows(scene, standardTpl)
+            if (windowResult != null) return windowResult
+            return calibratePartyByFocusedCorner(scene, standardTpl)
+        } finally {
+            scene.release()
+        }
+    }
 
-        // per-ROI 近傍探索 (iOS runPartySelectAutoCal と同方式)。
-        // 旧実装は全画面 NMS top-3 で、非フォーカス行のスコア低下時に
-        // 左半分の磁石 (ネームプレート左隣) へ枠が乗っ取られる誤校正があった
-        // (iPhone15 報告 2026-06-28)。各パーティのデフォルト中心の周囲だけを
-        // 探索することで、磁石 (左半分) と上下ツールバーを構造的に排除する。
-        //
-        // デフォルト中心は CalibrationData の partySelectBoxes 初期値
-        // (Pixel10Pro 1080x2364 基準、cx=850/1080, cy=1030/1430/1830/2364) と一致。
+    /** [scene] の矩形内 (テンプレ中心が入る範囲) で [tpl] を倍率 [s] で照合し、(スコア, 中心 x, 中心 y) を返す */
+    private fun matchInRect(scene: Mat, tpl: Mat, s: Double, cx: Double, cy: Double, halfW: Double, upH: Double, downH: Double): Triple<Double, Double, Double>? {
+        val scaled = Mat()
+        Imgproc.resize(tpl, scaled, Size(), s, s, Imgproc.INTER_CUBIC)
+        val tw = scaled.cols(); val th = scaled.rows()
+        val x0 = (cx - halfW - tw / 2.0).toInt().coerceAtLeast(0)
+        val y0 = (cy - upH - th / 2.0).toInt().coerceAtLeast(0)
+        val x1 = (cx + halfW + tw / 2.0).toInt().coerceAtMost(scene.cols())
+        val y1 = (cy + downH + th / 2.0).toInt().coerceAtMost(scene.rows())
+        if (tw < 4 || x1 - x0 <= tw || y1 - y0 <= th) { scaled.release(); return null }
+        val roi = scene.submat(y0, y1, x0, x1)
+        val result = Mat()
+        Imgproc.matchTemplate(roi, scaled, result, Imgproc.TM_CCOEFF_NORMED)
+        val mm = Core.minMaxLoc(result)
+        result.release(); roi.release(); scaled.release()
+        return Triple(mm.maxVal, x0 + mm.maxLoc.x + tw / 2.0, y0 + mm.maxLoc.y + th / 2.0)
+    }
+
+    /**
+     * 段階 1: 既定位置の近傍 3 窓 (iOS runPartySelectAutoCal と同方式)。
+     * 旧実装は全画面 NMS top-3 で、非フォーカス行のスコア低下時に左半分の磁石 (ネームプレート左隣) へ
+     * 枠が乗っ取られる誤校正があった (iPhone15 報告 2026-06-28)。各パーティのデフォルト中心
+     * (Pixel10Pro 1080x2364 基準、cx=850/1080, cy=1030/1430/1830/2364) の周囲だけを探す。
+     * X ±0.12 → 0.67〜0.91 (左半分の磁石を窓外に追い出す)。Y は上下非対称 (上 0.125 / 下 0.044)。
+     * ゲーム UI は幅基準でスケールし上寄せ配置のため、縦長端末では枠が上へシフトする
+     * (21:9 Xperia 1080x2520 実測 2026-08-01: P1 0.364 / P2 0.519 / P3 0.671)。
+     *
+     * 26.12.1: 次の 3 条件がそろったときだけ採用する (そろわなければ段階 2 へ)。
+     *  - 最高スコア ≥ PARTY_THRESHOLD (0.7、REC 中に「選択中」と見なす値): 選択中の枠が写っている
+     *    (旧ゲート 0.4 では選択枠の無いスクショや別の画面でも 0.6 前後の磁石で「成功」していた)
+     *  - 3 窓とも ≥ 0.4: 選択していない枠の角 (0.55〜0.6) も窓の中に見つかった
+     *  - 隣の行と半行以上離れている: 窓が重なる端末で 2 つの窓が同じ角を拾っていない
+     */
+    private fun calibratePartyInDefaultWindows(scene: Mat, tpl: Mat): PartyCalibration? {
+        val sceneW = scene.cols().toDouble()
+        val sceneH = scene.rows().toDouble()
         val roiCxRatio = 850.0 / 1080.0
         val roiCyRatios = doubleArrayOf(1030.0 / 2364.0, 1430.0 / 2364.0, 1830.0 / 2364.0)
-        // X ±0.12 → 0.67〜0.91 (左半分の磁石を窓外に追い出す)
-        //
-        // Y は上下非対称。ゲーム UI は幅基準でスケールし上寄せ配置のため、
-        // Pixel(19.7:9) より縦長の端末では実際の枠が画面比で上方向へシフトする
-        // (21:9 Xperia 1080x2520 実測 2026-08-01: P1 0.364 / P2 0.519 / P3 0.671、
-        //  下の行ほどズレが累積し P3 は旧 ±0.065 窓の 77px 上)。
-        // 上 0.125 / 下 0.044 (計 0.169 = 行間隔) で、隣接窓と重ならない上限まで
-        // 上方向に拡張する。21:9 実測値でも P3 に比率 0.022 (約56px) の余裕を確保。
         val halfWRatio = 0.12
         val upHalfHRatio = 0.125
         val downHalfHRatio = 0.044
 
-        data class PartyCandidate(val configs: List<BoxConfig>, val score: Double, val maxScore: Double, val uiScale: Double)
-        var bestCandidate: PartyCandidate? = null
-
-        // 検索対象のテンプレートリスト
-        val targets = listOfNotNull(
-            customTpl?.let { "custom" to it },
-            "standard" to standardTpl
-        )
-
-        for ((type, tpl) in targets) {
-            val grayTpl = Mat()
-            Imgproc.cvtColor(tpl, grayTpl, Imgproc.COLOR_RGB2GRAY)
-
-            // カスタムの場合は 1.0 固定、標準の場合はマルチスケール
-            val scales = if (type == "custom") listOf(1.0) else listOf(0.7, 1.0, 1.3, 1.6, 1.9, 2.2, 2.5)
-
-            for (s in scales) {
-                val scaledTpl = Mat()
-                Imgproc.resize(grayTpl, scaledTpl, Size(), s, s, Imgproc.INTER_CUBIC)
-                val tplW = scaledTpl.cols()
-                val tplH = scaledTpl.rows()
-
-                if (tplW >= sceneW || tplH >= sceneH) {
-                    scaledTpl.release()
-                    continue
-                }
-
-                // 各パーティ ROI の近傍窓内だけで best を取り、その窓の位置を採用する。
-                val currentConfigs = mutableListOf<BoxConfig>()
-                var sumScore = 0.0
-                var maxScore = 0.0
-                var ok = true
-                for (cyR in roiCyRatios) {
-                    val cxPx = roiCxRatio * sceneW
-                    val cyPx = cyR * sceneH
-                    // テンプレ中心が窓 (±half) 内に収まるよう ±(half + tpl/2) で submat を切り出す
-                    val x0 = (cxPx - halfWRatio * sceneW - tplW / 2.0).toInt().coerceAtLeast(0)
-                    val y0 = (cyPx - upHalfHRatio * sceneH - tplH / 2.0).toInt().coerceAtLeast(0)
-                    val x1 = (cxPx + halfWRatio * sceneW + tplW / 2.0).toInt().coerceAtMost(sceneW)
-                    val y1 = (cyPx + downHalfHRatio * sceneH + tplH / 2.0).toInt().coerceAtMost(sceneH)
-                    // 窓がテンプレより小さいと matchTemplate 不可 → この倍率は不採用
-                    if (x1 - x0 <= tplW || y1 - y0 <= tplH) { ok = false; break }
-
-                    val roiScene = grayScene.submat(y0, y1, x0, x1)
-                    val result = Mat()
-                    Imgproc.matchTemplate(roiScene, scaledTpl, result, Imgproc.TM_CCOEFF_NORMED)
-                    val mm = Core.minMaxLoc(result)
-                    result.release()
-                    roiScene.release()
-
-                    sumScore += mm.maxVal
-                    maxScore = maxOf(maxScore, mm.maxVal)
-                    val pos = mm.maxLoc
-                    val centerX = (x0 + pos.x + tplW / 2.0).toFloat() / sceneW
-                    val centerY = (y0 + pos.y + tplH / 2.0).toFloat() / sceneH
-                    currentConfigs.add(BoxConfig(centerX, centerY, tplW, tplH))
-                }
-
-                if (ok && currentConfigs.size == 3) {
-                    // カスタムの場合は画像サイズから uiScale を逆算、標準の場合は s をそのまま使う
-                    val calculatedUiScale = if (type == "custom") tplW.toDouble() / standardWidth else s
-                    if (bestCandidate == null || sumScore > bestCandidate!!.score) {
-                        bestCandidate = PartyCandidate(currentConfigs.sortedBy { it.centerY }, sumScore, maxScore, calculatedUiScale)
-                    }
-                }
-                scaledTpl.release()
+        var best: Pair<List<Triple<Double, Double, Double>>, Double>? = null
+        for (s in listOf(0.7, 1.0, 1.3, 1.6, 1.9, 2.2, 2.5)) {
+            val rows = roiCyRatios.map { cyR ->
+                matchInRect(scene, tpl, s, roiCxRatio * sceneW, cyR * sceneH, halfWRatio * sceneW, upHalfHRatio * sceneH, downHalfHRatio * sceneH)
             }
-            grayTpl.release()
+            if (rows.any { it == null }) continue
+            val found = rows.filterNotNull()
+            if (best == null || found.sumOf { it.first } > best.first.sumOf { it.first }) best = found to s
         }
+        val (rows, s) = best ?: return null
+        val pitch = PARTY_ROW_PITCH_REF * s
+        val distinct = (0 until 2).all { abs(rows[it + 1].third - rows[it].third) >= pitch / 2 }
+        if (rows.maxOf { it.first } < PARTY_THRESHOLD || rows.minOf { it.first } < 0.4 || !distinct) return null
 
-        grayScene.release()
-        fullMat.release()
+        val tw = (tpl.cols() * s).toInt(); val th = (tpl.rows() * s).toInt()
+        val sorted = rows.sortedBy { it.third }
+        val boxes = sorted.map { BoxConfig((it.second / sceneW).toFloat(), (it.third / sceneH).toFloat(), tw, th) }
+        val focusIndex = sorted.indices.maxByOrNull { sorted[it].first } ?: 0
+        return PartyCalibration(boxes, s.toFloat(), null, focusIndex)
+    }
 
-        // 最高スコア (= フォーカス行の水色 SELECT) が閾値未満なら校正失敗として null を返す。
-        // iOS handleAutoCalibrationResult の bestScore >= 0.4 ガードと同契約。
-        // このガードがないと、SELECT 枠が画面に映っていない状態 (P1〜P3 フォーカスなし等) でも
-        // 窓内のゴミマッチを黙って採用し、デタラメな位置で「校正成功」してしまう (テスター報告 2026-07-25)。
-        return bestCandidate?.takeIf { it.maxScore >= 0.4 }?.let { it.configs to it.uiScale.toFloat() }
+    /**
+     * 段階 2: 選択中の枠の右上角を画像全体から探し、行間隔から 3 枠を決める (26.12.1)。
+     * 行間隔はどの機種でもゲーム内 400 px (スマホ・iPad・Android タブで実測 389〜400)。
+     *  1. 1/2 縮小画像で倍率 0.4〜2.4 (0.1 刻み) を粗く探し、原寸で ±0.1 (0.02 刻み) を詰める
+     *  2. 選択中の角が PARTY_THRESHOLD 未満なら失敗 (選択枠の無いスクショ・別の画面は 0.60〜0.61 止まり)
+     *  3. 上の行に角 (≥ 0.4) が何段あるかで、選択中の枠の番号を決める (上が無ければ P1)
+     *  4. 他の行は予測位置の近傍で角を探し、見つからなければ (画面外・下部バーの下) 予測位置を使う
+     */
+    private fun calibratePartyByFocusedCorner(scene: Mat, tpl: Mat): PartyCalibration? {
+        val half = Mat()
+        Imgproc.resize(scene, half, Size(), 0.5, 0.5, Imgproc.INTER_AREA)
+        var coarseScore = -1.0; var coarseScale = 1.0; var coarseX = 0.0; var coarseY = 0.0
+        var s = 0.4
+        while (s <= 2.4 + 1e-9) {
+            val t = Mat()
+            Imgproc.resize(tpl, t, Size(), s * 0.5, s * 0.5, Imgproc.INTER_AREA)
+            if (t.cols() >= 8 && t.cols() < half.cols() && t.rows() < half.rows()) {
+                val result = Mat()
+                Imgproc.matchTemplate(half, t, result, Imgproc.TM_CCOEFF_NORMED)
+                val mm = Core.minMaxLoc(result)
+                if (mm.maxVal > coarseScore) {
+                    coarseScore = mm.maxVal; coarseScale = s
+                    coarseX = (mm.maxLoc.x + t.cols() / 2.0) * 2; coarseY = (mm.maxLoc.y + t.rows() / 2.0) * 2
+                }
+                result.release()
+            }
+            t.release()
+            s += 0.1
+        }
+        half.release()
+        if (coarseScore < 0) return null
+
+        var focus: Triple<Double, Double, Double>? = null
+        var scale = coarseScale
+        var fs = coarseScale - 0.1
+        while (fs <= coarseScale + 0.1 + 1e-9) {
+            val r = matchInRect(scene, tpl, fs, coarseX, coarseY, 50 * fs, 50 * fs, 50 * fs)
+            if (r != null && (focus == null || r.first > focus.first)) { focus = r; scale = fs }
+            fs += 0.02
+        }
+        val f = focus ?: return null
+        dataManager?.appendFlightLog(String.format(Locale.US, "パーティ校正 (全体探索) 選択中の角 %.3f 倍率 %.2f 位置 (%.3f, %.3f)",
+            f.first, scale, f.second / scene.cols(), f.third / scene.rows()))
+        if (f.first < PARTY_THRESHOLD) return null
+
+        val pitch = PARTY_ROW_PITCH_REF * scale
+        val halfW = 8 * scale
+        val halfH = 0.15 * pitch
+        fun cornerAt(rowOffset: Int): Triple<Double, Double, Double>? =
+            matchInRect(scene, tpl, scale, f.second, f.third + rowOffset * pitch, halfW, halfH, halfH)?.takeIf { it.first >= 0.4 }
+
+        // 上に角が何段あるか = 選択中の枠の番号 (0 = P1)
+        var focusIndex = 0
+        while (focusIndex < 2 && cornerAt(-(focusIndex + 1)) != null) focusIndex++
+
+        val tw = (tpl.cols() * scale).toInt(); val th = (tpl.rows() * scale).toInt()
+        val boxes = (0 until 3).map { i ->
+            val d = i - focusIndex
+            val (x, y) = when {
+                d == 0 -> f.second to f.third
+                else -> cornerAt(d)?.let { it.second to it.third } ?: (f.second to f.third + d * pitch)
+            }
+            BoxConfig((x / scene.cols()).toFloat(), (y / scene.rows()).toFloat(), tw, th)
+        }
+        return PartyCalibration(boxes, scale.toFloat(), pitch.toInt(), focusIndex)
+    }
+
+    /**
+     * パーティ選択の REC 中の探索窓: (中心を上へずらす px, 上下マージン px, 左右マージン px)。
+     * 段階 2 で校正した端末 (行間隔あり) は、スクロールで角が上へ動く範囲を覆う帯にする (26.12.1)。
+     * 最大スクロールは行間隔の 0.859 倍 (iPhone SE3 225/262・Android タブ 334/389 で一致) なので
+     * 上 0.90 / 下 0.05 × 行間隔。合計 0.95 < 1 で隣の行の帯とは重ならない。
+     * 行間隔なし (スマホ・旧データ) は従来の「上 200 / 下 100 × uiScale」のまま。
+     */
+    fun partySearchWindow(): Triple<Float, Int, Int> {
+        val hMargin = (ROI_PAD_PARTY_H * calibrationData.uiScale).toInt()
+        val pitch = calibrationData.partyRowPitchPx
+        if (pitch != null && pitch > 0) {
+            val up = pitch * PARTY_BAND_UP
+            val down = pitch * PARTY_BAND_DOWN
+            return Triple(((up - down) / 2).toFloat(), ((up + down) / 2).toInt(), hMargin)
+        }
+        val shift = (ROI_PAD_PARTY_SCROLL_V / 2f) * calibrationData.uiScale
+        val vMargin = ((ROI_PAD_PARTY_V + ROI_PAD_PARTY_SCROLL_V / 2) * calibrationData.uiScale).toInt()
+        return Triple(shift, vMargin, hMargin)
     }
 
     fun autoCalibrateResult(sceneBitmap: Bitmap, isWin: Boolean): Pair<BoxConfig, Float>? {
@@ -1386,13 +1456,10 @@ class BattleAnalyzer(private val monsterMaster: List<MonsterData>) {
         // 対称 ±200 では P2/P3 窓が接触し、想定超スクロール時に隣パーティを高スコア
         // 誤記録するため下側は据え置き、P? で止まる安全バッファを残す。
         // performColorMatchCached は対称窓のみのため「中心を上へ 50px ずらした ±150px 窓」で渡す。
-        val scrollShiftPx = (ROI_PAD_PARTY_SCROLL_V / 2f) * calibrationData.uiScale
+        // 26.12.1: 窓は partySearchWindow に集約 (全体探索で校正した端末は帯域窓)
+        val (scrollShiftPx, vMargin, hMargin) = partySearchWindow()
         for (i in calibrationData.partySelectBoxes.indices) {
             val config = calibrationData.partySelectBoxes[i]
-            // パーティ選択は垂直方向に大きな遊びを持たせる (+ 上方向スクロール吸収分の半分)
-            val vMargin = ((ROI_PAD_PARTY_V + ROI_PAD_PARTY_SCROLL_V / 2) * calibrationData.uiScale).toInt()
-            // 水平方向にもマージンを持たせる
-            val hMargin = (ROI_PAD_PARTY_H * calibrationData.uiScale).toInt()
             val shifted = config.copy(centerY = config.centerY - scrollShiftPx / bitmap.height)
             val score = performColorMatchCached(bitmap, shifted, template, vMargin, hMargin)
             

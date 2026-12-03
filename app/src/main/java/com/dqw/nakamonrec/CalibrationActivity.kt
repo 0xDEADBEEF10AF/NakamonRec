@@ -30,6 +30,8 @@ class CalibrationActivity : AppCompatActivity() {
     private var detectedScale: Float = 1.0f
     // VS 校正で実測した拡大率 (26.12.1)。VS モードの保存時に CalibrationData.vsMeasuredScale へ書く。null = 未計測
     private var vsMeasuredScale: Float? = null
+    // パーティ選択を全体探索で校正したときの行間隔 (26.12.1)。パーティモードの保存時に書く。null = 従来の窓
+    private var partyRowPitchPx: Int? = null
     // 校正画面の OpenCV 処理 (テンプレ読み込み・スコア計算・自動校正・テンプレ削除) はすべてこの 1 本で動かす。
     // 26.11.1: 画面を開いた直後のスコア計算とテンプレ読み込みをメインスレッドで行っていたため、
     // 低速端末で ANR (入力 5 秒無応答) が多発した (Vitals: findBestMonsterMatchMicroScales 11 件)。
@@ -90,6 +92,7 @@ class CalibrationActivity : AppCompatActivity() {
         val currentData = loadCalibrationData()
         detectedScale = currentData.uiScale
         vsMeasuredScale = currentData.vsMeasuredScale
+        partyRowPitchPx = currentData.partyRowPitchPx
         binding.calibrationView.setUiScale(detectedScale)
 
         binding.textInstruction.text = when (mode) {
@@ -195,6 +198,7 @@ class CalibrationActivity : AppCompatActivity() {
         val defaultData = CalibrationData()
         detectedScale = defaultData.uiScale
         if (mode == "vs") vsMeasuredScale = null
+        if (mode == "party") partyRowPitchPx = null
         binding.calibrationView.setUiScale(detectedScale)
         displayBoxes(defaultData)
         persistCalibration()
@@ -279,16 +283,18 @@ class CalibrationActivity : AppCompatActivity() {
             val templateBackup = templateFile?.let { backupCustomTemplate(it) }
             var newScale = detectedScale
             var newVsScale = vsMeasuredScale
+            var newPartyPitch = partyRowPitchPx
             val results: List<CalibrationView.CalibrationBox>? = when (mode) {
                 "party" -> {
                     val res = analyzer.autoCalibrateParty(bitmap)
                     if (res != null) {
-                        newScale = res.second
-                        
+                        newScale = res.uiScale
+                        newPartyPitch = res.rowPitchPx
+
                         // 自動校正で見つかった最適な枠をその場でカスタムテンプレートとして保存
-                        val configs = res.first
-                        val bestConfig = configs.maxByOrNull { analyzer.detectPartyScore(bitmap, it) }
-                        bestConfig?.let { analyzer.saveCustomTemplate(bitmap, it, "party_custom.png") }
+                        val configs = res.boxes
+                        // 選択中の枠 (水色) を切り出す。番号は自動校正が判定済み (26.12.1)
+                        configs.getOrNull(res.focusIndex)?.let { analyzer.saveCustomTemplate(bitmap, it, "party_custom.png") }
                         
                         configs.mapIndexed { i: Int, config: BoxConfig ->
                             val score = analyzer.detectPartyScore(bitmap, config)
@@ -364,6 +370,7 @@ class CalibrationActivity : AppCompatActivity() {
                     scoreGeneration++ // 進行中の枠スコア計算があっても、この結果を上書きさせない
                     detectedScale = newScale
                     vsMeasuredScale = newVsScale
+                    partyRowPitchPx = newPartyPitch
                     binding.calibrationView.setUiScale(detectedScale)
                     binding.calibrationView.setBoxes(results)
                     // 成功 = その場で保存 (画面は閉じず、枠とスコアで結果を確認できる。「戻る」で閉じる)
@@ -467,6 +474,7 @@ class CalibrationActivity : AppCompatActivity() {
         when (mode) {
             "party" -> {
                 data.partySelectBoxes = updatedBoxes.map { BoxConfig(it.centerX, it.centerY, it.width, it.height) }
+                data.partyRowPitchPx = partyRowPitchPx
             }
             "vs" -> {
                 val vs = updatedBoxes.find { it.id == 0 } ?: return

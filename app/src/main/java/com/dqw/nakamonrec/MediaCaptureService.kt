@@ -307,6 +307,17 @@ class MediaCaptureService : Service() {
                 dataManager.appendFlightLog(String.format(Locale.US, "📐 実測倍率を使用 VS校正=%.3f (スクショ幅 %d) → フレーム換算 %.3f", measured, shotW, atFrame))
             }
         }
+        // 校正スクショと取り込み画面の形 (縦横比) が違えば知らせる (26.12.1)。校正位置は画像に対する比率なので、
+        // Fold の開閉・分割画面で「アプリだけ共有」・トリミングしたスクショでは位置がずれる。1% は縦横比の丸め誤差を除く幅
+        val shotH = cal.vsScreenshotHeight
+        if (shotW != null && shotH != null && shotW > 0 && shotH > 0 && width > 0 && height > 0) {
+            val shotAspect = shotW.toDouble() / shotH
+            val frameAspect = width.toDouble() / height
+            if (kotlin.math.abs(frameAspect / shotAspect - 1.0) > 0.01) {
+                dataManager.appendFlightLog(String.format(Locale.US, "⚠️ 画面の形が校正時と違う: 校正スクショ %dx%d / 取り込み %dx%d", shotW, shotH, width, height))
+                Toast.makeText(this, getString(R.string.toast_aspect_mismatch), Toast.LENGTH_LONG).show()
+            }
+        }
 
         mediaProjection?.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() { stopSelf() }
@@ -485,9 +496,7 @@ class MediaCaptureService : Service() {
                 // 画面遷移中のフェードフレームでの誤上書きを防ぐ（初回検知 or 心変わり時のみ）。
                 // 切り出し範囲は detectSelectedParty の非対称探索窓 (上200/下100) と同期:
                 // 「中心を上へ 50px ずらした ±150px 窓」で切り出す (スクロール時のヒット位置もサムネに写す)
-                val scrollShiftPx = (BattleAnalyzer.ROI_PAD_PARTY_SCROLL_V / 2f) * analyzer.calibrationData.uiScale
-                val vMargin = ((BattleAnalyzer.ROI_PAD_PARTY_V + BattleAnalyzer.ROI_PAD_PARTY_SCROLL_V / 2) * analyzer.calibrationData.uiScale).toInt()
-                val hMargin = (BattleAnalyzer.ROI_PAD_PARTY_H * analyzer.calibrationData.uiScale).toInt()
+                val (scrollShiftPx, vMargin, hMargin) = analyzer.partySearchWindow()
                 analyzer.calibrationData.partySelectBoxes.forEachIndexed { i, config ->
                     val shifted = config.copy(centerY = config.centerY - scrollShiftPx / bitmap.height)
                     analyzer.saveRoi(bitmap, shifted, "party_p$i", vMargin, hMargin)

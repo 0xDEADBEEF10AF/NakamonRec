@@ -192,5 +192,8 @@ data class CalibrationData(
     // uiScale は全画面の校正で上書きされるため、VS の値は別に持つ。null = 未計測 (旧データ。従来の計算のまま)
     var vsMeasuredScale: Float? = null,
     var vsScreenshotWidth: Int? = null,
-    var vsScreenshotHeight: Int? = null
+    var vsScreenshotHeight: Int? = null,
+    // 26.12.1: パーティ選択を全体探索で校正したときの行間隔 (校正スクショ px)。
+    // REC 中はスクロールを覆う帯域窓に使う。null = 従来の窓 (スマホ・旧データ)
+    var partyRowPitchPx: Int? = null
 )

@@ -129,6 +129,7 @@
     <string name="toast_scanning">スキャン中…</string>
     <string name="msg_analyzing">画像を解析中…\nしばらくお待ちください</string>
     <string name="toast_calibration_saved">校正を保存しました</string>
+    <string name="toast_aspect_mismatch">画面の形が校正したスクショと違います。いまの画面で撮ったスクショで校正し直してください</string>
     <string name="toast_default_restored">デフォルト位置に戻しました</string>
     <string name="toast_image_not_found">画像ファイルが見つかりません</string>
     <string name="toast_import_first">先に画像をインポートしてください</string>
