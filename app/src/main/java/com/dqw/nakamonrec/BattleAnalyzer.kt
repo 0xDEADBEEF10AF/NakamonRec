@@ -9,6 +9,7 @@ import org.opencv.core.*
 import org.opencv.imgproc.Imgproc
 import java.io.File
 import java.util.Locale
+import kotlin.math.abs
 
 class BattleAnalyzer(private val monsterMaster: List<MonsterData>) {
     private val identifiedNames = arrayOfNulls<String>(8)
@@ -118,9 +119,44 @@ class BattleAnalyzer(private val monsterMaster: List<MonsterData>) {
     fun getWinTemplate(): Mat? = winTemplate
     fun getLoseTemplate(): Mat? = loseTemplate
 
+    /**
+     * REC 中のフレーム幅 (MediaCaptureService.setupVirtualDisplay で設定)。
+     * VS 校正の実測倍率をフレームの解像度へ換算するのに使う (26.12.1)
+     */
+    var frameWidth: Int = 0
+        set(value) {
+            if (field == value) return
+            field = value
+            cachedScale = -1.0
+            prepareScaledTemplates()
+        }
+
+    /**
+     * VS 校正で実測した倍率を、幅 [frameW] の画像での「モンスターの拡大率」に換算する (26.12.1)。
+     * null = 従来の計算 (幅 / 1080) を使う。未計測の旧データに加え、縦長スマホのように実測値が
+     * 幅 / 1080 と 5% 以内で一致する端末も null を返し、従来の挙動を 1 bit も変えない
+     * (5% = 実測の刻み 2.5% の倍。これより大きいずれは Fold 1.92→1.04、iPad 1.32→1.02 などの別物)
+     */
+    private fun measuredMonsterScale(frameW: Int): Double? {
+        val s = calibrationData.vsMeasuredScale ?: return null
+        val shotW = calibrationData.vsScreenshotWidth ?: return null
+        if (frameW <= 0 || shotW <= 0) return null
+        return nonWidthBasedScale(s.toDouble() * frameW / shotW, frameW)
+    }
+
+    /** 幅 [imageW] の画像での拡大率 [scale] が「幅 / 1080」と 5% 以内なら null (従来の計算を使う)、違えばそのまま返す */
+    fun nonWidthBasedScale(scale: Double, imageW: Int): Double? {
+        if (imageW <= 0) return null
+        val widthBased = imageW / TEMPLATE_BASE_WIDTH
+        return if (abs(scale / widthBased - 1.0) <= 0.05) null else scale
+    }
+
     private fun prepareScaledTemplates() {
         val s = calibrationData.uiScale.toDouble()
-        if (s == cachedScale) return
+        val measured = measuredMonsterScale(frameWidth)
+        // キャッシュは uiScale と実測倍率の両方が同じときだけ使う
+        val cacheKey = s * 1000.0 + (measured ?: 0.0)
+        if (cacheKey == cachedScale) return
 
         scaledMonsterTemplates.values.forEach { list -> list.forEach { it.release() } }
         scaledMonsterTemplates.clear()
@@ -133,7 +169,9 @@ class BattleAnalyzer(private val monsterMaster: List<MonsterData>) {
         //       1/uiScale で INTER_AREA ダウンサンプリングして比較する。
         //   uiScale ≤ 1.0 (Pixel-base / 小型機):
         //     従来通りテンプレを uiScale × micro で pre-scale して使う。
-        val templateBaseScale = if (s > 1.0) 1.0 else s
+        //   26.12.1: VS 校正の実測倍率があればそれを使う (uiScale は全画面の校正で上書きされるため)
+        val monsterScale = measured ?: s
+        val templateBaseScale = if (monsterScale > 1.0) 1.0 else monsterScale
         // GALAXY等の特殊なレンダリング（場所による縮小）に対応するため、探索範囲を +/- 10% に拡大
         val microScales = listOf(templateBaseScale * 0.90, templateBaseScale * 0.95, templateBaseScale * 1.0, templateBaseScale * 1.05, templateBaseScale * 1.10)
 
@@ -177,7 +215,7 @@ class BattleAnalyzer(private val monsterMaster: List<MonsterData>) {
         // カスタムテンプレートは 1.0 固定
         partyCustomTemplateScaled?.release(); partyCustomTemplateScaled = partyCustomTemplate?.let { val m = Mat(); it.copyTo(m); m }
 
-        cachedScale = s
+        cachedScale = cacheKey
     }
 
     fun loadTemplates(context: Context) {
@@ -315,7 +353,7 @@ class BattleAnalyzer(private val monsterMaster: List<MonsterData>) {
             val ref = workScene.cols() / TEMPLATE_BASE_WIDTH
             coarseScales + (0..8).map { ref * (0.90 + 0.025 * it) }
         } else coarseScales
-        for (s in scales) {
+        fun tryScale(s: Double) {
             val workTpl = Mat()
             Imgproc.resize(template, workTpl, Size(), s, s, Imgproc.INTER_CUBIC)
             if (useGray) Imgproc.cvtColor(workTpl, workTpl, Imgproc.COLOR_RGB2GRAY)
@@ -332,6 +370,15 @@ class BattleAnalyzer(private val monsterMaster: List<MonsterData>) {
                 result.release()
             }
             workTpl.release()
+        }
+        scales.forEach { tryScale(it) }
+        // 26.12.1: 最良の倍率の周辺 (×0.90〜1.10、0.025 刻み) も試す。画面幅と表示倍率が比例しない端末
+        // (Fold 全画面: 幅基準 1.92 / 正解 1.05) では正解が飛び飛びの既定倍率 (1.0 と 1.1) の間に落ち、
+        // 通常 VS が 0.748 止まりで大会用 VS (0.791) に負けてグランプリと誤判定していた (Mac で再現、
+        // 周辺も試すと通常 0.859 で正しく判定。スマホ・分割・タブレット・iPad の 5 枚も判定は変わらない)
+        if (fineAroundWidthRef && bestScore > -1.0) {
+            val center = bestScale
+            (0..8).filter { it != 4 }.forEach { tryScale(center * (0.90 + 0.025 * it)) }
         }
 
         val res = if (bestScore > 0.4) {
@@ -990,6 +1037,12 @@ class BattleAnalyzer(private val monsterMaster: List<MonsterData>) {
 
     fun isAllIdentified(): Boolean = identifiedNames.all { it != null }
 
+    /** モンスター 8 枠の切り出し画像 (last_roi_monster_*.png) を消す。戦闘開始時に呼ぶ */
+    fun clearMonsterRois() {
+        val ctx = appContext ?: return
+        for (i in 0 until 8) File(ctx.filesDir, "last_roi_monster_$i.png").delete()
+    }
+
     /**
      * バースト解析を一括実行する (iOS版 performDeepAnalysis 同期ロジック)
      *
@@ -1226,7 +1279,9 @@ class BattleAnalyzer(private val monsterMaster: List<MonsterData>) {
             //   ユーザーが校正画面で「デフォルト」を選ぶと uiScale=1.0 が保存されてしまい、
             //   POCO F7 等の高 DPI 端末でも Case D が起動しないバグがあった。
             //   実フレーム幅 / 1080-base で見ると uiScale 保存値に依存せず判定できる。
-            val effectiveScale = fullMat.cols() / TEMPLATE_BASE_WIDTH
+            //   26.12.1: VS 校正の実測倍率があればそちらを使う (Fold 全画面では幅基準 1.92 で
+            //   ROI を半分に縮めてしまい、モンスターを識別できなかった)
+            val effectiveScale = measuredMonsterScale(fullMat.cols()) ?: (fullMat.cols() / TEMPLATE_BASE_WIDTH)
             if (effectiveScale > 1.0) {
                 // ROI をテンプレネイティブ解像度にダウンサンプリング (INTER_AREA)
                 val inv = 1.0 / effectiveScale
@@ -1425,7 +1480,7 @@ class BattleAnalyzer(private val monsterMaster: List<MonsterData>) {
         return performColorMatchCached(bitmap, config, template, vMargin, hMargin)
     }
 
-    fun detectMonsterScore(bitmap: Bitmap, config: BoxConfig): Double {
+    fun detectMonsterScore(bitmap: Bitmap, config: BoxConfig, scaleOverride: Double? = null): Double {
         val mat = Mat()
         Utils.bitmapToMat(bitmap, mat)
         Imgproc.cvtColor(mat, mat, Imgproc.COLOR_RGBA2RGB)
@@ -1448,7 +1503,8 @@ class BattleAnalyzer(private val monsterMaster: List<MonsterData>) {
             // tryIdentify と同じ Case D ダウンサンプリング戦略を適用
             // (発動条件は実フレーム幅基準。uiScale 保存値には依存しない)
             val workRoi = Mat()
-            val effectiveScale = mat.cols() / TEMPLATE_BASE_WIDTH
+            // 校正画面では、表示中の VS 校正の実測倍率を [scaleOverride] で受け取る (26.12.1)
+            val effectiveScale = scaleOverride ?: measuredMonsterScale(mat.cols()) ?: (mat.cols() / TEMPLATE_BASE_WIDTH)
             if (effectiveScale > 1.0) {
                 val inv = 1.0 / effectiveScale
                 Imgproc.resize(roi, workRoi, Size(), inv, inv, Imgproc.INTER_AREA)

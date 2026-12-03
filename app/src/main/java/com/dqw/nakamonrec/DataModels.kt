@@ -184,5 +184,13 @@ data class CalibrationData(
     ),
     // 勝敗判定 (WINとLOSEを個別に管理)
     var winBox: BoxConfig = BoxConfig(540f / 1080f, 720f / 2364f, 1000, 400),
-    var loseBox: BoxConfig = BoxConfig(540f / 1080f, 720f / 2364f, 1000, 400)
+    var loseBox: BoxConfig = BoxConfig(540f / 1080f, 720f / 2364f, 1000, 400),
+
+    // 26.12.1: VS 画面の校正で実測したゲーム画面の拡大率 (校正スクショ上の値) と、そのスクショの寸法。
+    // ゲームは「スマホ幅の列」を拡大率 s で描くため、フォルダブル・タブレット・分割画面では
+    // s が「画面幅 / 1080」と一致しない (Fold 全画面 実測 1.04 / 幅基準 1.92)。
+    // uiScale は全画面の校正で上書きされるため、VS の値は別に持つ。null = 未計測 (旧データ。従来の計算のまま)
+    var vsMeasuredScale: Float? = null,
+    var vsScreenshotWidth: Int? = null,
+    var vsScreenshotHeight: Int? = null
 )

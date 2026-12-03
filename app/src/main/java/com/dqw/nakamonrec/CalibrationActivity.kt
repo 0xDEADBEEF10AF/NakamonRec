@@ -28,6 +28,8 @@ class CalibrationActivity : AppCompatActivity() {
     private var lastWinRecord: BattleRecord? = null
     private var lastLoseRecord: BattleRecord? = null
     private var detectedScale: Float = 1.0f
+    // VS 校正で実測した拡大率 (26.12.1)。VS モードの保存時に CalibrationData.vsMeasuredScale へ書く。null = 未計測
+    private var vsMeasuredScale: Float? = null
     // 校正画面の OpenCV 処理 (テンプレ読み込み・スコア計算・自動校正・テンプレ削除) はすべてこの 1 本で動かす。
     // 26.11.1: 画面を開いた直後のスコア計算とテンプレ読み込みをメインスレッドで行っていたため、
     // 低速端末で ANR (入力 5 秒無応答) が多発した (Vitals: findBestMonsterMatchMicroScales 11 件)。
@@ -87,6 +89,7 @@ class CalibrationActivity : AppCompatActivity() {
 
         val currentData = loadCalibrationData()
         detectedScale = currentData.uiScale
+        vsMeasuredScale = currentData.vsMeasuredScale
         binding.calibrationView.setUiScale(detectedScale)
 
         binding.textInstruction.text = when (mode) {
@@ -191,6 +194,7 @@ class CalibrationActivity : AppCompatActivity() {
 
         val defaultData = CalibrationData()
         detectedScale = defaultData.uiScale
+        if (mode == "vs") vsMeasuredScale = null
         binding.calibrationView.setUiScale(detectedScale)
         displayBoxes(defaultData)
         persistCalibration()
@@ -274,6 +278,7 @@ class CalibrationActivity : AppCompatActivity() {
             // 退避 (= 削除) もテンプレの Mat を触るので executor 上で
             val templateBackup = templateFile?.let { backupCustomTemplate(it) }
             var newScale = detectedScale
+            var newVsScale = vsMeasuredScale
             val results: List<CalibrationView.CalibrationBox>? = when (mode) {
                 "party" -> {
                     val res = analyzer.autoCalibrateParty(bitmap)
@@ -296,6 +301,8 @@ class CalibrationActivity : AppCompatActivity() {
                     val autoData = analyzer.autoCalibrateBattleScene(bitmap)
                     if (autoData != null) {
                         newScale = autoData.uiScale
+                        newVsScale = autoData.uiScale
+                        val scaleOverride = monsterScaleOverride(bitmap, newVsScale)
 
                         // 見つかったVSロゴをその場でカスタムテンプレートとして保存
                         analyzer.saveCustomTemplate(bitmap, autoData.vsBox, "vs_custom.png")
@@ -308,12 +315,12 @@ class CalibrationActivity : AppCompatActivity() {
                         list.add(CalibrationView.CalibrationBox(0, autoData.vsBox.centerX, autoData.vsBox.centerY, autoData.vsBox.width, autoData.vsBox.height, "VS", vsScore, lastMeasuredRecord?.vsScore ?: -1.0))
                         
                         autoData.enemyPartyBoxes.forEachIndexed { i: Int, b: BoxConfig ->
-                            val s = analyzer.detectMonsterScore(bitmap, b)
+                            val s = analyzer.detectMonsterScore(bitmap, b, scaleOverride)
                             val actual = lastMeasuredRecord?.enemyPartyScores?.getOrNull(i) ?: -1.0
                             list.add(CalibrationView.CalibrationBox(10+i, b.centerX, b.centerY, b.width, b.height, "敵${i+1}", s, actual))
                         }
                         autoData.myPartyBoxes.forEachIndexed { i: Int, b: BoxConfig ->
-                            val s = analyzer.detectMonsterScore(bitmap, b)
+                            val s = analyzer.detectMonsterScore(bitmap, b, scaleOverride)
                             val actual = lastMeasuredRecord?.myPartyScores?.getOrNull(i) ?: -1.0
                             list.add(CalibrationView.CalibrationBox(20+i, b.centerX, b.centerY, b.width, b.height, "自${i+1}", s, actual))
                         }
@@ -356,6 +363,7 @@ class CalibrationActivity : AppCompatActivity() {
                 if (results != null) {
                     scoreGeneration++ // 進行中の枠スコア計算があっても、この結果を上書きさせない
                     detectedScale = newScale
+                    vsMeasuredScale = newVsScale
                     binding.calibrationView.setUiScale(detectedScale)
                     binding.calibrationView.setBoxes(results)
                     // 成功 = その場で保存 (画面は閉じず、枠とスコアで結果を確認できる。「戻る」で閉じる)
@@ -402,12 +410,12 @@ class CalibrationActivity : AppCompatActivity() {
                 val vsScore = if (bitmap != null) analyzer.detectVsScore(bitmap, data.vsBox) else -1.0
                 list.add(CalibrationView.CalibrationBox(0, data.vsBox.centerX, data.vsBox.centerY, data.vsBox.width, data.vsBox.height, "VS", vsScore, lastMeasuredRecord?.vsScore ?: -1.0))
                 data.enemyPartyBoxes.forEachIndexed { i: Int, config: BoxConfig ->
-                    val s = if (bitmap != null) analyzer.detectMonsterScore(bitmap, config) else -1.0
+                    val s = if (bitmap != null) analyzer.detectMonsterScore(bitmap, config, monsterScaleOverride(bitmap, vsMeasuredScale)) else -1.0
                     val actual = lastMeasuredRecord?.enemyPartyScores?.getOrNull(i) ?: -1.0
                     list.add(CalibrationView.CalibrationBox(10 + i, config.centerX, config.centerY, config.width, config.height, "敵${i + 1}", s, actual))
                 }
                 data.myPartyBoxes.forEachIndexed { i: Int, b: BoxConfig ->
-                    val s = if (bitmap != null) analyzer.detectMonsterScore(bitmap, b) else -1.0
+                    val s = if (bitmap != null) analyzer.detectMonsterScore(bitmap, b, monsterScaleOverride(bitmap, vsMeasuredScale)) else -1.0
                     val actual = lastMeasuredRecord?.myPartyScores?.getOrNull(i) ?: -1.0
                     list.add(CalibrationView.CalibrationBox(20 + i, b.centerX, b.centerY, b.width, b.height, "自${i + 1}", s, actual))
                 }
@@ -426,6 +434,13 @@ class CalibrationActivity : AppCompatActivity() {
             else -> emptyList()
         }
     }
+
+    /**
+     * 校正画面のモンスタースコア用の倍率 (26.12.1)。VS 校正の実測倍率 [vsScale] が「画面幅 / 1080」と
+     * 違う端末 (フォルダブル・タブレット・分割画面) のときだけ返し、スマホでは null (従来の計算)
+     */
+    private fun monsterScaleOverride(bitmap: Bitmap, vsScale: Float?): Double? =
+        vsScale?.let { analyzer.nonWidthBasedScale(it.toDouble(), bitmap.width) }
 
     private fun loadCalibrationData(): CalibrationData {
         val prefs = getSharedPreferences("NakamonPrefs", MODE_PRIVATE)
@@ -456,6 +471,10 @@ class CalibrationActivity : AppCompatActivity() {
             "vs" -> {
                 val vs = updatedBoxes.find { it.id == 0 } ?: return
                 data.vsBox = BoxConfig(vs.centerX, vs.centerY, vs.width, vs.height)
+                // 実測倍率は校正スクショの寸法とセットで保存する (REC 中はフレームの解像度へ換算して使う)
+                data.vsMeasuredScale = vsMeasuredScale
+                data.vsScreenshotWidth = vsMeasuredScale?.let { sourceBitmap?.width }
+                data.vsScreenshotHeight = vsMeasuredScale?.let { sourceBitmap?.height }
                 data.enemyPartyBoxes = updatedBoxes.filter { it.id in 10..13 }.map { BoxConfig(it.centerX, it.centerY, it.width, it.height) }
                 data.myPartyBoxes = updatedBoxes.filter { it.id in 20..23 }.map { BoxConfig(it.centerX, it.centerY, it.width, it.height) }
             }
@@ -777,13 +796,14 @@ class CalibrationActivity : AppCompatActivity() {
                 val list = mutableListOf<CalibrationView.CalibrationBox>()
                 val vsScore = analyzer.detectVsScore(bitmap, autoData.vsBox)
                 list.add(CalibrationView.CalibrationBox(0, autoData.vsBox.centerX, autoData.vsBox.centerY, autoData.vsBox.width, autoData.vsBox.height, "VS", vsScore, lastMeasuredRecord?.vsScore ?: -1.0))
+                val scaleOverride = monsterScaleOverride(bitmap, autoData.uiScale)
                 autoData.enemyPartyBoxes.forEachIndexed { i, b ->
-                    val s = analyzer.detectMonsterScore(bitmap, b)
+                    val s = analyzer.detectMonsterScore(bitmap, b, scaleOverride)
                     val actual = lastMeasuredRecord?.enemyPartyScores?.getOrNull(i) ?: -1.0
                     list.add(CalibrationView.CalibrationBox(10 + i, b.centerX, b.centerY, b.width, b.height, "敵${i + 1}", s, actual))
                 }
                 autoData.myPartyBoxes.forEachIndexed { i, b ->
-                    val s = analyzer.detectMonsterScore(bitmap, b)
+                    val s = analyzer.detectMonsterScore(bitmap, b, scaleOverride)
                     val actual = lastMeasuredRecord?.myPartyScores?.getOrNull(i) ?: -1.0
                     list.add(CalibrationView.CalibrationBox(20 + i, b.centerX, b.centerY, b.width, b.height, "自${i + 1}", s, actual))
                 }
@@ -795,6 +815,7 @@ class CalibrationActivity : AppCompatActivity() {
                 binding.layoutProgress.visibility = View.GONE
                 if (results != null) {
                     scoreGeneration++ // 進行中の枠スコア計算があっても、この結果を上書きさせない
+                    vsMeasuredScale = detectedScale
                     binding.calibrationView.setUiScale(detectedScale)
                     binding.calibrationView.setBoxes(results)
                     // 成功 = その場で保存 (通常の自動校正と同じ)

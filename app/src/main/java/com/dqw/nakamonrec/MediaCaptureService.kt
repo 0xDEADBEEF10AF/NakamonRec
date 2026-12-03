@@ -296,6 +296,17 @@ class MediaCaptureService : Service() {
 
         val scale = width.toFloat() / 1080f
         dataManager.appendFlightLog(String.format(Locale.US, "校正完了 frame寸法=%dx%d scale=%.3f", width, height, scale))
+        // VS 校正の実測倍率をこのフレーム幅へ換算させる (26.12.1)。フォルダブル等で幅基準と違う場合だけログに残す
+        analyzer.frameWidth = width
+        val cal = analyzer.calibrationData
+        val measured = cal.vsMeasuredScale
+        val shotW = cal.vsScreenshotWidth
+        if (measured != null && shotW != null && shotW > 0) {
+            val atFrame = measured.toDouble() * width / shotW
+            if (analyzer.nonWidthBasedScale(atFrame, width) != null) {
+                dataManager.appendFlightLog(String.format(Locale.US, "📐 実測倍率を使用 VS校正=%.3f (スクショ幅 %d) → フレーム換算 %.3f", measured, shotW, atFrame))
+            }
+        }
 
         mediaProjection?.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() { stopSelf() }
@@ -517,6 +528,9 @@ class MediaCaptureService : Service() {
             currentSessionId = System.currentTimeMillis()
             currentState = State.IN_BATTLE
             analyzer.resetIdentification()
+            // 前の戦闘のモンスター切り出し画像を消す (この戦闘で切り出せなかった枠に古い画像が残り、
+            // マッチングスコア詳細で別の戦闘のモンスターが表示されていた。26.12.1)
+            analyzer.clearMonsterRois()
             lastActiveRecord = null // レコードの器をクリア
             
             clearBurstImages()
