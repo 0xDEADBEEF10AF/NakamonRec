@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+        横に広い画面 (フォルダブルを開いた状態・タブレット。最小幅 600dp 以上) のダイアログ幅 (26.12.1)。
+        既定ではダイアログが画面幅いっぱい近くに広がり、ファイル・集計メニューなどが間延びしていた。
+        メイン・戦績画面の中身 (幅 = 高さ × 9/16、Fold 全画面で約 460dp) より少し狭い 400dp に固定する。
+        スマホ・分割画面の窓 (最小幅 600dp 未満) はこの定義を使わず従来どおり。
+    -->
+    <style name="Theme.NakamonRec.Dialog" parent="Base.Theme.NakamonRec.Dialog">
+        <item name="windowFixedWidthMajor">400dp</item>
+        <item name="windowFixedWidthMinor">400dp</item>
+    </style>
+</resources>

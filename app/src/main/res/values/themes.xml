@@ -11,7 +11,11 @@
         iOS の dark sheet と揃えた共通ダイアログテーマ。
         全 AlertDialog.Builder に第 2 引数で渡して使用する。
     -->
-    <style name="Theme.NakamonRec.Dialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
+    <!-- 中身は Base.Theme.NakamonRec.Dialog に置き、Theme.NakamonRec.Dialog は画面幅ごとに差し替える
+         (values-sw600dp: 横に広い画面ではダイアログの幅を固定する。26.12.1) -->
+    <style name="Theme.NakamonRec.Dialog" parent="Base.Theme.NakamonRec.Dialog" />
+
+    <style name="Base.Theme.NakamonRec.Dialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
         <item name="colorSurface">#252525</item>
         <item name="android:colorBackground">#252525</item>
         <item name="colorOnSurface">#FFFFFF</item>
