@@ -21,6 +21,10 @@ class BattleDataManager(private val context: Context) {
     }
 
     private val gson = Gson()
+
+    /** 戦績を保存するたびに呼ばれる (REC 中のサービスが、表示中の画面へ更新を知らせるのに使う。26.12.1) */
+    var onHistorySaved: (() -> Unit)? = null
+
     // デフォルト名を統一
     var currentFileName: String = "default_record"
     var history: BattleHistory = BattleHistory()
@@ -263,6 +267,7 @@ class BattleDataManager(private val context: Context) {
         // 自動エクスポート (2026-11-02): ON なら保存のたびに利用者指定フォルダへ CSV/HTML を上書きする
         // (連続保存は 1 秒でまとめる。失敗しても保存自体には影響させない)
         AutoExportManager.onHistorySaved(context, this)
+        onHistorySaved?.invoke()
     }
 
     /**

@@ -41,6 +41,7 @@ class AboutActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityAboutBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        WideScreenLayout.apply(binding.root) // 横に広い画面ではスマホ相当の幅で中央に (26.12.1)
 
         // edge-to-edge のため、ステータスバー/ナビゲーションバー分をルートの padding で避ける
         ViewCompat.setOnApplyWindowInsetsListener(binding.rootAbout) { v, insets ->

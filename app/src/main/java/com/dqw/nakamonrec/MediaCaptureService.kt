@@ -86,6 +86,8 @@ class MediaCaptureService : Service() {
         const val ACTION_RELOAD_SETTINGS = "com.dqw.nakamonrec.ACTION_RELOAD_SETTINGS"
         const val ACTION_RELOAD_HISTORY = "com.dqw.nakamonrec.ACTION_RELOAD_HISTORY"
         const val ACTION_STOP_FROM_NOTIFICATION = "com.dqw.nakamonrec.ACTION_STOP_FROM_NOTIFICATION"
+        // REC 中に戦績を保存した (分割画面などで表示中のメイン・戦績画面が読み直す。26.12.1)
+        const val ACTION_HISTORY_UPDATED = "com.dqw.nakamonrec.ACTION_HISTORY_UPDATED"
         var isRunning = false
     }
 
@@ -119,6 +121,7 @@ class MediaCaptureService : Service() {
         super.onCreate()
         isRunning = true
         dataManager = BattleDataManager(this)
+        dataManager.onHistorySaved = { sendBroadcast(Intent(ACTION_HISTORY_UPDATED).setPackage(packageName)) }
         dataManager.appendFlightLog("Service起動")
         
         analyzer = BattleAnalyzer(dataManager.monsterMaster)

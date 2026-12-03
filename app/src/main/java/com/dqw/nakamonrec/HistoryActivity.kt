@@ -49,6 +49,7 @@ class HistoryActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityHistoryBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        WideScreenLayout.apply(binding.root) // 横に広い画面ではスマホ相当の幅で中央に (26.12.1)
 
         supportActionBar?.setDisplayHomeAsUpEnabled(true)
         supportActionBar?.title = getString(R.string.title_history)
@@ -2582,6 +2583,33 @@ class HistoryActivity : AppCompatActivity() {
                 showEditRecordDialog(position + 1)
             }
             .show()
+    }
+
+    /**
+     * REC 中にサービスが戦績を保存したら読み直す (分割画面で DQW の横に戦績を表示しているとき追従させる。26.12.1)。
+     * 編集操作はどれも保存前にファイルを読み直し、レコードの位置 (サービスは末尾に追記するだけ) で書き換えるので、
+     * ダイアログを開いている間に裏で読み直しても編集内容は失われない。一覧は DiffUtil 更新でスクロール位置を保つ
+     */
+    private val historyUpdatedReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context?, intent: Intent?) {
+            if (intent?.action != MediaCaptureService.ACTION_HISTORY_UPDATED) return
+            dataManager.loadHistory(dataManager.currentFileName)
+            setupUI()
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        androidx.core.content.ContextCompat.registerReceiver(
+            this, historyUpdatedReceiver,
+            android.content.IntentFilter(MediaCaptureService.ACTION_HISTORY_UPDATED),
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+    }
+
+    override fun onStop() {
+        super.onStop()
+        unregisterReceiver(historyUpdatedReceiver)
     }
 
     override fun onSupportNavigateUp(): Boolean {

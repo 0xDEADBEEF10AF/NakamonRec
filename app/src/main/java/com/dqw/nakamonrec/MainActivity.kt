@@ -53,8 +53,10 @@ class MainActivity : AppCompatActivity() {
 
     private val serviceStopReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == MediaCaptureService.ACTION_SERVICE_STOPPED) {
-                updateUI(false)
+            when (intent?.action) {
+                MediaCaptureService.ACTION_SERVICE_STOPPED -> updateUI(false)
+                // REC 中に戦績が保存された (分割画面で横に表示しているとき勝率・試合数を追従させる。26.12.1)
+                MediaCaptureService.ACTION_HISTORY_UPDATED -> updateUI(MediaCaptureService.isRunning)
             }
         }
     }
@@ -148,6 +150,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        WideScreenLayout.apply(binding.root) // 横に広い画面ではスマホ相当の幅で中央に (26.12.1)
 
         var currentVersionName = ""
         try {
@@ -1058,7 +1061,7 @@ class MainActivity : AppCompatActivity() {
     // About 画面 (旧 Readme ダイアログ)。iOS HelpView と同じカード構成の AboutActivity に移行 (26.10.1)
     private fun showReadmeDialog() { startActivity(Intent(this, AboutActivity::class.java)) }
 
-    override fun onStart() { super.onStart(); ContextCompat.registerReceiver(this, serviceStopReceiver, IntentFilter(MediaCaptureService.ACTION_SERVICE_STOPPED), ContextCompat.RECEIVER_NOT_EXPORTED); updateUI(MediaCaptureService.isRunning) }
+    override fun onStart() { super.onStart(); ContextCompat.registerReceiver(this, serviceStopReceiver, IntentFilter(MediaCaptureService.ACTION_SERVICE_STOPPED).apply { addAction(MediaCaptureService.ACTION_HISTORY_UPDATED) }, ContextCompat.RECEIVER_NOT_EXPORTED); updateUI(MediaCaptureService.isRunning) }
     override fun onStop() { super.onStop(); unregisterReceiver(serviceStopReceiver) }
     private fun startCaptureService(resultCode: Int, data: Intent, reset: Boolean) { val serviceIntent = Intent(this, MediaCaptureService::class.java).apply { putExtra("RESULT_CODE", resultCode); putExtra("DATA", data); putExtra("RESET_STATS", reset) }; ContextCompat.startForegroundService(this, serviceIntent); updateUI(true) }
     private fun stopCaptureService() { stopService(Intent(this, MediaCaptureService::class.java)); updateUI(false) }
