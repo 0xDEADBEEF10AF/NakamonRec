@@ -3,11 +3,19 @@
     <!--
         横に広い画面 (フォルダブルを開いた状態・タブレット。最小幅 600dp 以上) のダイアログ幅 (26.12.1)。
         既定ではダイアログが画面幅いっぱい近くに広がり、ファイル・集計メニューなどが間延びしていた。
-        メイン・戦績画面の中身 (幅 = 高さ × 9/16、Fold 全画面で約 460dp) より少し狭い 400dp に固定する。
+        メイン・戦績画面の中身 (幅 = 高さ × 9/16、Fold 全画面で約 460dp) より狭い 360dp に固定する。
+
+        最低幅 (windowMinWidthMajor/Minor) も下げる: 既定の「画面幅の 65% 前後」が固定幅より優先され、
+        固定幅 400dp だけでは Fold 全画面で画面の約 7 割 (中身の列より広い) のままだった (ビーフ実機 2026-12-06)。
+        AppCompat (app:) と Android 本体 (android:) の両方に同名の属性があるため両方指定する。
         スマホ・分割画面の窓 (最小幅 600dp 未満) はこの定義を使わず従来どおり。
     -->
     <style name="Theme.NakamonRec.Dialog" parent="Base.Theme.NakamonRec.Dialog">
-        <item name="windowFixedWidthMajor">400dp</item>
-        <item name="windowFixedWidthMinor">400dp</item>
+        <item name="windowFixedWidthMajor">360dp</item>
+        <item name="windowFixedWidthMinor">360dp</item>
+        <item name="windowMinWidthMajor">30%</item>
+        <item name="windowMinWidthMinor">30%</item>
+        <item name="android:windowMinWidthMajor">30%</item>
+        <item name="android:windowMinWidthMinor">30%</item>
     </style>
 </resources>
