@@ -417,9 +417,12 @@ class BattleAnalyzer(private val monsterMaster: List<MonsterData>) {
         Imgproc.cvtColor(fullMat, fullMat, Imgproc.COLOR_RGBA2RGB)
 
         // 各種テンプレートで個別に検索
-        val customRes = findTemplateWithScale(fullMat, vsCustomTemplate, true, 0.3f, 0.8f)
-        val fmRes = findTemplateWithScale(fullMat, vsFmTemplate, true, 0.3f, 0.8f, fineAroundWidthRef = true)
-        val mgRes = findTemplateWithScale(fullMat, vsMgTemplate, true, 0.3f, 0.8f, fineAroundWidthRef = true)
+        // 26.12.1: カラーで照合する (旧: グレー)。グレーでは大会用 VS が通常の VS 画面にも 0.79〜0.86 で一致し、
+        // 通常/大会の差が 0.014〜0.10 しかなく Fold 全画面でグランプリと誤判定していた。カラーなら差 0.21〜0.26
+        // (スマホ・Fold・Galaxy Fold7・iPad・Android タブ 10 枚)、GP の VS 画面では大会用が 0.14 上回る
+        val customRes = findTemplateWithScale(fullMat, vsCustomTemplate, false, 0.3f, 0.8f)
+        val fmRes = findTemplateWithScale(fullMat, vsFmTemplate, false, 0.3f, 0.8f, fineAroundWidthRef = true)
+        val mgRes = findTemplateWithScale(fullMat, vsMgTemplate, false, 0.3f, 0.8f, fineAroundWidthRef = true)
 
         // 最もスコアの高い結果を位置基準として採用
         val bestRes = listOfNotNull(customRes, fmRes, mgRes).maxByOrNull { it.score }
@@ -648,9 +651,12 @@ class BattleAnalyzer(private val monsterMaster: List<MonsterData>) {
         Imgproc.cvtColor(fullMat, fullMat, Imgproc.COLOR_RGBA2RGB)
 
         // VS マッチング (autoCalibrateBattleScene と同じ)
-        val customRes = findTemplateWithScale(fullMat, vsCustomTemplate, true, 0.3f, 0.8f)
-        val fmRes = findTemplateWithScale(fullMat, vsFmTemplate, true, 0.3f, 0.8f, fineAroundWidthRef = true)
-        val mgRes = findTemplateWithScale(fullMat, vsMgTemplate, true, 0.3f, 0.8f, fineAroundWidthRef = true)
+        // 26.12.1: カラーで照合する (旧: グレー)。グレーでは大会用 VS が通常の VS 画面にも 0.79〜0.86 で一致し、
+        // 通常/大会の差が 0.014〜0.10 しかなく Fold 全画面でグランプリと誤判定していた。カラーなら差 0.21〜0.26
+        // (スマホ・Fold・Galaxy Fold7・iPad・Android タブ 10 枚)、GP の VS 画面では大会用が 0.14 上回る
+        val customRes = findTemplateWithScale(fullMat, vsCustomTemplate, false, 0.3f, 0.8f)
+        val fmRes = findTemplateWithScale(fullMat, vsFmTemplate, false, 0.3f, 0.8f, fineAroundWidthRef = true)
+        val mgRes = findTemplateWithScale(fullMat, vsMgTemplate, false, 0.3f, 0.8f, fineAroundWidthRef = true)
         // 大会用 (MG) が通常 (FM) を上回れば大会 VS と判定 (通常経路と同じ、GP モード連動用)
         lastVsCalibrationWasTournament = (mgRes?.score ?: -1.0) > (fmRes?.score ?: -1.0)
         val bestRes = listOfNotNull(customRes, fmRes, mgRes).maxByOrNull { it.score }
