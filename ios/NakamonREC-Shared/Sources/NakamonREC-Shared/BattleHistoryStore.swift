@@ -56,7 +56,23 @@ public final class BattleHistoryStore: @unchecked Sendable {
               let names = try? fileManager.contentsOfDirectory(atPath: dir.path) else {
             return []
         }
-        return names.filter { $0.hasSuffix(".json") }.sorted()
+        // 並びは拡張子を除いた名前で決める (Android は拡張子なしの名前を並べるため、「.」の扱いで差が出ないように)
+        return names.filter { $0.hasSuffix(".json") }
+            .sorted { Self.nameOrder(String($0.dropLast(5)), String($1.dropLast(5))) }
+    }
+
+    /// 戦績ファイル一覧の並び順 (26.12.1、Android FileNameOrder.byName と同じ規則)。
+    /// 名前を先頭から 1 文字ずつ比べる単純な名前順。半角英字の大文字小文字は区別しない。
+    /// それ以外 (数字・かな・漢字など) は文字コード (UTF-16) 順。両 OS で結果が一致するよう、ロケール依存の比較は使わない。
+    /// 「年月_名前」で付けたファイルはそのまま時系列に並ぶ (ビーフ決定 2026-12-06「ルールはシンプルな方がよい」)。
+    /// 以前は大文字小文字を区別する文字コード順だった
+    public static func nameOrder(_ lhs: String, _ rhs: String) -> Bool {
+        func lower(_ c: UInt16) -> UInt16 { (c >= 65 && c <= 90) ? c + 32 : c }
+        let a = Array(lhs.utf16), b = Array(rhs.utf16)
+        for k in 0..<min(a.count, b.count) where lower(a[k]) != lower(b[k]) {
+            return lower(a[k]) < lower(b[k])
+        }
+        return a.count < b.count
     }
 
     /// 現在アクティブなファイル名 (存在しなければ default.json を作成して返す)

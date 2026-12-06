@@ -320,7 +320,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showFileSelectorDialog() {
         val files = filesDir.listFiles { file -> file.extension == "json" && file.name != "monsters.json" }
-        val fileNames = files?.map { it.nameWithoutExtension }?.toTypedArray() ?: arrayOf()
+        val fileNames = files?.map { it.nameWithoutExtension }?.sortedWith(FileNameOrder.byName)?.toTypedArray() ?: arrayOf()
         
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -387,7 +387,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showMergeSelectorDialog() {
         val files = filesDir.listFiles { file -> file.extension == "json" && file.name != "monsters.json" }
-        val fileNames = files?.map { it.nameWithoutExtension }?.toTypedArray() ?: arrayOf()
+        val fileNames = files?.map { it.nameWithoutExtension }?.sortedWith(FileNameOrder.byName)?.toTypedArray() ?: arrayOf()
         if (fileNames.isEmpty()) {
             showTopToast("マージできるファイルがありません")
             return
