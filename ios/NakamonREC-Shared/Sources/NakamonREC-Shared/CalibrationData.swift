@@ -119,9 +119,12 @@ public enum CalibrationDefaults {
 
     /// 16:9 プロファイル判定。SE3 = h/w 1.78、19.5:9 iPhone = 2.16 で間は大きく空いている。
     /// スクショ/配信フレーム/画面サイズのどれで判定しても同じ結果になる
+    /// 26.12.1: 下限 1.7 を追加。iPad (h/w 1.33〜1.45) まで 16:9 扱いになり、SE3 専用の固定座標と帯域窓が
+    /// 当たっていた (iPad は全体探索のパーティ校正と、その行間隔による帯域窓を使う)。16:9 の iPhone は 1.78
     public static func isWide16x9(width: Double, height: Double) -> Bool {
         guard width > 0 else { return false }
-        return height / width < 1.85
+        let ratio = height / width
+        return ratio >= 1.7 && ratio < 1.85
     }
 
     /// 16:9 のパーティ枠静止位置 (未スクロール時)。
